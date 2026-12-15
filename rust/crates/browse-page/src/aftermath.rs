@@ -136,11 +136,11 @@ async fn describe_aftermath(
     } else if before.url != url {
         out.insert("urlChanged".into(), json!({ "from": before.url }));
     }
-    let mut ready_state_done = false;
+    let mut ready_state_loading = false;
     if navigated && page.dialog().is_none() {
         let main = page.main_frame();
         if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
-            ready_state_done = matches!(info["readyState"].as_str(), Some("interactive" | "complete"));
+            ready_state_loading = info["readyState"].as_str() == Some("loading");
             if let Some(title) = info["title"].as_str() {
                 out.insert("title".into(), json!(title));
             }
@@ -198,18 +198,23 @@ async fn describe_aftermath(
             if outcome.status == "cleared" {
                 out.insert("url".into(), json!(page.main_url()));
                 let main = page.main_frame();
-                if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await
-                    && let Some(title) = info["title"].as_str() {
+                if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
+                    ready_state_loading = info["readyState"].as_str() == Some("loading");
+                    if let Some(title) = info["title"].as_str() {
                         out.insert("title".into(), json!(title));
                     }
+                }
             }
             if let Some(warning) = warning {
                 out.insert("warning".into(), json!(warning));
             }
         }
+    if !out.contains_key("crashed") && page.events_since(before.seq).iter().any(|e| matches!(e, TabEvent::Crashed)) {
+        out.insert("crashed".into(), json!(true));
+    }
     if dcl_timed_out
         && navigated
-        && !ready_state_done
+        && ready_state_loading
         && page.dialog().is_none()
         && !page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded)
         && !out.contains_key("dialog")
@@ -226,23 +231,31 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use browse_core::testing::SingleTabBrowser;
-    use browse_core::{Dialog, DialogKind, DocumentId, Frame, FrameId, LoadState, PageEvent, TabDriver};
+    use browse_core::{CloseReason, Dialog, DialogKind, DocumentId, DriverError, Frame, FrameId, LoadState, PageEvent, TabDriver};
     use tokio::sync::broadcast;
 
     use super::*;
 
+    #[derive(Clone, Copy)]
+    enum FrameInfoMode {
+        Ready(&'static str),
+        ErrorPage,
+        Fail,
+        CrashDuringProbe,
+    }
+
     struct FakeAftermathTab {
         events: broadcast::Sender<PageEvent>,
         doc: AtomicU64,
-        ready_state: &'static str,
+        frame_info: FrameInfoMode,
     }
 
     impl FakeAftermathTab {
-        fn new(ready_state: &'static str) -> Arc<Self> {
+        fn new(frame_info: FrameInfoMode) -> Arc<Self> {
             Arc::new(Self {
                 events: broadcast::channel(32).0,
                 doc: AtomicU64::new(1),
-                ready_state,
+                frame_info,
             })
         }
 
@@ -310,10 +323,27 @@ mod tests {
         }
         async fn call(&self, _: &browse_core::Receiver, function: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
             if function.contains("frameInfo") {
-                return Ok(Ok(browse_core::Evaluated::Json(json!({
-                    "title": "Submitted",
-                    "readyState": self.ready_state,
-                }))));
+                return match self.frame_info {
+                    FrameInfoMode::Ready(ready_state) => Ok(Ok(browse_core::Evaluated::Json(json!({
+                        "title": "Submitted",
+                        "readyState": ready_state,
+                    })))),
+                    FrameInfoMode::ErrorPage => Ok(Ok(browse_core::Evaluated::Json(json!({
+                        "title": "Error",
+                        "readyState": "loading",
+                        "errorPage": true,
+                        "netError": "net::ERR_CONNECTION_REFUSED",
+                    })))),
+                    FrameInfoMode::Fail => Err(DriverError::Unsupported("frameInfo")),
+                    FrameInfoMode::CrashDuringProbe => {
+                        let _ = self.events.send(PageEvent::Closed(CloseReason::Crashed));
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(Ok(browse_core::Evaluated::Json(json!({
+                            "title": "Submitted",
+                            "readyState": "loading",
+                        }))))
+                    }
+                };
             }
             Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
         }
@@ -362,12 +392,16 @@ mod tests {
         }
     }
 
-    async fn setup(ready_state: &'static str) -> (ToolContext, Arc<FakeAftermathTab>, Arc<TabPage>, Before) {
-        let tab = FakeAftermathTab::new(ready_state);
+    async fn setup_mode(frame_info: FrameInfoMode) -> (ToolContext, Arc<FakeAftermathTab>, Arc<TabPage>, Before) {
+        let tab = FakeAftermathTab::new(frame_info);
         let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(tab.clone())), file_roots: Vec::new() };
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let before = before(&ctx, &page).await;
         (ctx, tab, page, before)
+    }
+
+    async fn setup(ready_state: &'static str) -> (ToolContext, Arc<FakeAftermathTab>, Arc<TabPage>, Before) {
+        setup_mode(FrameInfoMode::Ready(ready_state)).await
     }
 
     async fn wait_committed(page: &Arc<TabPage>, doc: u64) {
@@ -478,5 +512,107 @@ mod tests {
         assert_eq!(out["dialog"]["message"], json!("Hold on"));
         assert_eq!(out["dialog"]["pending"], json!(true));
         assert!(!out.contains_key("warning"), "dialog should not emit timeout warning: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn interactive_ready_state_without_dcl_event_emits_no_warning() {
+        let (ctx, tab, page, before) = setup("interactive").await;
+        tab.commit(2, "https://example.test/interactive");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert!(!out.contains_key("warning"), "interactive document should not warn: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_frame_info_probe_without_dcl_emits_no_warning() {
+        let (ctx, tab, page, before) = setup_mode(FrameInfoMode::Fail).await;
+        tab.commit(2, "https://example.test/probe-failed");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert!(!out.contains_key("warning"), "failed frameInfo probe should not warn: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn existing_error_page_warning_is_preserved_on_dcl_timeout() {
+        let (ctx, tab, page, before) = setup_mode(FrameInfoMode::ErrorPage).await;
+        tab.commit(2, "https://example.test/down");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(
+            out.get("warning"),
+            Some(&json!("The browser could not load https://example.test/down (net::ERR_CONNECTION_REFUSED) and shows its error page instead."))
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_before_describe_sets_crashed_without_timeout_warning() {
+        let (ctx, tab, page, before) = setup("loading").await;
+        tab.commit(2, "https://example.test/crash-early");
+        wait_committed(&page, 2).await;
+        let _ = tab.events.send(PageEvent::Closed(CloseReason::Crashed));
+        assert!(
+            page.wait_until(Duration::from_secs(2), Duration::from_millis(5), |p| {
+                p.events_since(before.seq).iter().any(|e| matches!(e, TabEvent::Crashed))
+            })
+            .await
+        );
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(out.get("crashed"), Some(&json!(true)));
+        assert!(!out.contains_key("warning"), "crashed tab should not emit timeout warning: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn crash_during_async_probe_sets_crashed_without_timeout_warning() {
+        let (ctx, tab, page, before) = setup_mode(FrameInfoMode::CrashDuringProbe).await;
+        tab.commit(2, "https://example.test/crash-late");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(out.get("crashed"), Some(&json!(true)));
+        assert!(!out.contains_key("warning"), "late crash during probe should not emit timeout warning: {out:?}");
     }
 }
