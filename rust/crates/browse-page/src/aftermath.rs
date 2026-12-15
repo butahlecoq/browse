@@ -65,6 +65,7 @@ fn started_navigation(events: &[TabEvent]) -> (bool, bool) {
 
 pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, options: AfterOptions) -> Map<String, Value> {
     let seq = before.seq;
+    let mut dcl_timed_out = false;
     if options.expect_navigation && page.dialog().is_none() {
         // A navigation the input started synchronously is announced before Chrome answers the input event, so it
         // is already queued; this short wait catches it and ones started a frame later.
@@ -83,14 +84,32 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
         let (_, committed) = started_navigation(&page.events_since(seq));
         if committed {
             let main = page.main_frame();
-            let remaining = options.navigation_timeout.saturating_sub(before.started.elapsed()).max(Duration::from_millis(500));
-            page.wait_until(remaining, Duration::from_millis(100), |page| page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()).await;
+            let remaining = options
+                .navigation_timeout
+                .saturating_sub(before.started.elapsed())
+                .max(options.navigation_timeout.min(Duration::from_millis(500)));
+            let dcl_ready = page
+                .wait_until(remaining, Duration::from_millis(100), |page| {
+                    page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()
+                })
+                .await;
+            dcl_timed_out = !dcl_ready && page.dialog().is_none();
         }
     }
-    describe(ctx, page, before, options).await
+    describe_aftermath(ctx, page, before, options, dcl_timed_out).await
 }
 
 pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, options: AfterOptions) -> Map<String, Value> {
+    describe_aftermath(ctx, page, before, options, false).await
+}
+
+async fn describe_aftermath(
+    ctx: &ToolContext,
+    page: &Arc<TabPage>,
+    before: &Before,
+    options: AfterOptions,
+    dcl_timed_out: bool,
+) -> Map<String, Value> {
     // A dialog browse answers by itself (auto policy, beforeunload) is being handled in the background.
     if page.dialog().is_some() && page.blocking_dialog().is_none() {
         page.wait_until(Duration::from_secs(2), Duration::from_millis(25), |page| page.dialog().is_none()).await;
@@ -117,9 +136,11 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
     } else if before.url != url {
         out.insert("urlChanged".into(), json!({ "from": before.url }));
     }
+    let mut ready_state_done = false;
     if navigated && page.dialog().is_none() {
         let main = page.main_frame();
         if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
+            ready_state_done = matches!(info["readyState"].as_str(), Some("interactive" | "complete"));
             if let Some(title) = info["title"].as_str() {
                 out.insert("title".into(), json!(title));
             }
@@ -186,5 +207,276 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
                 out.insert("warning".into(), json!(warning));
             }
         }
+    if dcl_timed_out
+        && navigated
+        && !ready_state_done
+        && page.dialog().is_none()
+        && !page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded)
+        && !out.contains_key("dialog")
+        && !out.contains_key("crashed")
+        && !out.contains_key("warning")
+    {
+        out.insert("warning".into(), json!("Timed out waiting for domcontentloaded after navigation; the page may still be loading."));
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use browse_core::testing::SingleTabBrowser;
+    use browse_core::{Dialog, DialogKind, DocumentId, Frame, FrameId, LoadState, PageEvent, TabDriver};
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    struct FakeAftermathTab {
+        events: broadcast::Sender<PageEvent>,
+        doc: AtomicU64,
+        ready_state: &'static str,
+    }
+
+    impl FakeAftermathTab {
+        fn new(ready_state: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                events: broadcast::channel(32).0,
+                doc: AtomicU64::new(1),
+                ready_state,
+            })
+        }
+
+        fn commit(&self, doc: u64, url: &str) {
+            self.doc.store(doc, Ordering::SeqCst);
+            let _ = self.events.send(PageEvent::NavigationStarted {
+                frame: FrameId::from("top"),
+                navigation: None,
+                url: url.into(),
+            });
+            let _ = self.events.send(PageEvent::Committed {
+                frame: FrameId::from("top"),
+                document: DocumentId(doc),
+                navigation: None,
+                url: url.into(),
+                name: String::new(),
+            });
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl browse_core::CaptureDriver for FakeAftermathTab {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(browse_core::DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(browse_core::DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TabDriver for FakeAftermathTab {
+        fn events(&self) -> broadcast::Receiver<PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<Frame>> {
+            Ok(vec![Frame {
+                id: FrameId::from("top"),
+                parent: None,
+                url: "https://example.test/form".into(),
+                name: String::new(),
+                document: DocumentId(self.doc.load(Ordering::SeqCst)),
+            }])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            Err(browse_core::DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            let doc = self.doc.load(Ordering::SeqCst);
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                realm.world,
+                DocumentId(doc),
+                format!("helpers-{doc}"),
+            ))))
+        }
+        async fn call(&self, _: &browse_core::Receiver, function: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            if function.contains("frameInfo") {
+                return Ok(Ok(browse_core::Evaluated::Json(json!({
+                    "title": "Submitted",
+                    "readyState": self.ready_state,
+                }))));
+            }
+            Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DriverResult<browse_core::DragOutcome> {
+            Ok(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::NoDialog)
+        }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(browse_core::DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(browse_core::DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver {
+            self
+        }
+    }
+
+    async fn setup(ready_state: &'static str) -> (ToolContext, Arc<FakeAftermathTab>, Arc<TabPage>, Before) {
+        let tab = FakeAftermathTab::new(ready_state);
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(tab.clone())), file_roots: Vec::new() };
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        let before = before(&ctx, &page).await;
+        (ctx, tab, page, before)
+    }
+
+    async fn wait_committed(page: &Arc<TabPage>, doc: u64) {
+        assert!(
+            page.wait_until(Duration::from_secs(2), Duration::from_millis(5), |p| p.frame("top").map(|f| f.generation) == Some(doc))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn dcl_timeout_with_loading_ready_state_emits_warning() {
+        let (ctx, tab, page, before) = setup("loading").await;
+        tab.commit(2, "https://example.test/slow");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(out.get("url"), Some(&json!("https://example.test/slow")));
+        assert_eq!(out.get("title"), Some(&json!("Submitted")));
+        assert_eq!(
+            out.get("warning"),
+            Some(&json!("Timed out waiting for domcontentloaded after navigation; the page may still be loading."))
+        );
+    }
+
+    #[tokio::test]
+    async fn dcl_reached_emits_no_warning() {
+        let (ctx, tab, page, before) = setup("interactive").await;
+        tab.commit(2, "https://example.test/fast");
+        tab.events
+            .send(PageEvent::Loaded {
+                frame: FrameId::from("top"),
+                document: DocumentId(2),
+                state: LoadState::DomContentLoaded,
+            })
+            .unwrap();
+        assert!(
+            page.wait_until(Duration::from_secs(2), Duration::from_millis(5), |p| {
+                p.lifecycle_has("top", LoadState::DomContentLoaded)
+            })
+            .await
+        );
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(out.get("url"), Some(&json!("https://example.test/fast")));
+        assert!(!out.contains_key("warning"), "unexpected warning: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn bfcache_complete_ready_state_without_dcl_event_emits_no_warning() {
+        let (ctx, tab, page, before) = setup("complete").await;
+        tab.commit(2, "https://example.test/cached");
+        wait_committed(&page, 2).await;
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(60), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert!(!out.contains_key("warning"), "bfcache restore should not warn: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn dialog_during_dcl_wait_emits_dialog_without_timeout_warning() {
+        let (ctx, tab, page, before) = setup("loading").await;
+        tab.commit(2, "https://example.test/dialog");
+        wait_committed(&page, 2).await;
+
+        let events = tab.events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = events.send(PageEvent::DialogOpened(Dialog {
+                kind: DialogKind::Alert,
+                message: "Hold on".into(),
+                default_prompt: String::new(),
+                url: "https://example.test/dialog".into(),
+            }));
+        });
+
+        let out = after(
+            &ctx,
+            &page,
+            &before,
+            AfterOptions { expect_navigation: true, navigation_timeout: Duration::from_millis(500), detect_challenge: false },
+        )
+        .await;
+
+        assert_eq!(out.get("navigated"), Some(&json!(true)));
+        assert_eq!(out["dialog"]["message"], json!("Hold on"));
+        assert_eq!(out["dialog"]["pending"], json!(true));
+        assert!(!out.contains_key("warning"), "dialog should not emit timeout warning: {out:?}");
+    }
 }
