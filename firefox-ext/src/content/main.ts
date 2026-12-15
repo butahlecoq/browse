@@ -8,11 +8,14 @@
 
 import { ffBrowser, hasFfBrowser, type BrowserMessageSender } from "../browser"
 import {
+  clearSelectAllTarget,
   deepActiveElement,
   handleDrag,
   handleKey,
   handlePointer,
   insertIntoEditable,
+  markValueInputSelected,
+  viewportScreenOrigin,
   type DragPayload,
   type KeyPayload,
   type PointerPayload,
@@ -223,6 +226,8 @@ export function createContentDispatcher() {
         const innerH = r.height - borderTop - borderBottom
         if (Math.abs(innerH / el.clientHeight - 1) > 0.02) scaled = true
       }
+      const isTop = typeof window !== "undefined" && (!window.parent || window.parent === window)
+      const origin = isTop ? viewportScreenOrigin() : null
       return {
         isIframe: true,
         frameId: safeGetFrameId(el),
@@ -231,6 +236,7 @@ export function createContentDispatcher() {
         left: r.left + borderLeft + padLeft,
         top: r.top + borderTop + padTop,
         transformed: hasTransform || scaled,
+        ...(origin ? { screenOriginX: origin.x, screenOriginY: origin.y } : {}),
       }
     }
     return { isIframe: false }
@@ -383,6 +389,13 @@ export function createContentDispatcher() {
         let val = fn.apply(helpersObj, resolvedArgs)
         if (payload.awaitPromise && val && typeof (val as PromiseLike<unknown>).then === "function") {
           val = await (val as PromiseLike<unknown>)
+        }
+        if (method === "fill") {
+          markValueInputSelected(val === "needsinput" ? deepActiveElement() : null)
+        } else if (method === "selectText") {
+          markValueInputSelected(val === "done" ? deepActiveElement() : null)
+        } else if (method === "caretToEnd") {
+          clearSelectAllTarget()
         }
         return encodeResult(val, Boolean(payload.returnsRef))
       }

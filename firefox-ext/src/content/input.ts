@@ -6,6 +6,8 @@ export type PointerPayload = {
   readonly kind: "move" | "down" | "up" | "wheel"
   readonly x: number
   readonly y: number
+  readonly screenX?: number
+  readonly screenY?: number
   readonly button?: string
   readonly clickCount?: number
   readonly modifiers?: number
@@ -27,6 +29,8 @@ export type DragPayload = {
   readonly fromY: number
   readonly toX: number
   readonly toY: number
+  readonly frameScreenX?: number
+  readonly frameScreenY?: number
   readonly steps?: Array<{ readonly x: number; readonly y: number }>
   readonly modifiers?: number
 }
@@ -181,11 +185,12 @@ function applyValueTextControlEdit(
   target: HTMLInputElement,
   inputType: string,
   data: string | null,
-  nextValue: string,
+  plan: (prev: string, wasSelectAll: boolean) => string,
 ): InputOutcome {
   if (!isValueTextInput(target)) {
     return { ok: false, code: "unsupported", reason: "control does not support synthetic text editing" }
   }
+  const wasSelectAll = selectAllTarget === target
   const bi = new InputEvent("beforeinput", {
     ...(data !== null ? { data } : {}),
     inputType,
@@ -197,7 +202,11 @@ function applyValueTextControlEdit(
     return { ok: false, code: "refused", reason: `${inputType} cancelled by beforeinput` }
   }
   selectAllTarget = null
+  if (!isValueTextInput(target)) {
+    return { ok: false, code: "refused", reason: `${inputType} blocked because control became non-editable` }
+  }
   const prev = target.value ?? ""
+  const nextValue = plan(prev, wasSelectAll)
   if (nextValue === prev) {
     return { ok: true }
   }
@@ -263,6 +272,9 @@ function applyTextControlEdit(
   if (!target.dispatchEvent(bi)) {
     return { ok: false, code: "refused", reason: `${inputType} cancelled by beforeinput` }
   }
+  if (!isSelectionTextInput(target)) {
+    return { ok: false, code: "refused", reason: `${inputType} blocked because control became non-editable` }
+  }
   const prev = target.value ?? ""
   const clampedStart = Math.min(start, prev.length)
   const clampedEnd = Math.min(end, prev.length)
@@ -309,14 +321,94 @@ function scrollNearest(el: Element | null, dx: number, dy: number) {
   window.scrollBy(dx, dy)
 }
 
-function windowChromeOffset(): { readonly dx: number; readonly dy: number } {
-  const outerW = Number(window.outerWidth) || 0
-  const innerW = Number(window.innerWidth) || 0
-  const outerH = Number(window.outerHeight) || 0
-  const innerH = Number(window.innerHeight) || 0
+function chromeOffsetFor(win: Partial<Window>): { readonly dx: number; readonly dy: number } {
+  const outerW = Number(win.outerWidth) || 0
+  const innerW = Number(win.innerWidth) || 0
+  const outerH = Number(win.outerHeight) || 0
+  const innerH = Number(win.innerHeight) || 0
   const chromeX = Math.max(0, (outerW - innerW) / 2)
   const chromeY = Math.max(0, outerH - innerH - chromeX)
   return { dx: Math.round(chromeX), dy: Math.round(chromeY) }
+}
+
+export function viewportScreenOrigin(): { readonly x: number; readonly y: number } {
+  if (typeof window === "undefined") return { x: 0, y: 0 }
+  const chrome = chromeOffsetFor(window)
+  return {
+    x: Math.round((Number(window.screenX) || 0) + chrome.dx),
+    y: Math.round((Number(window.screenY) || 0) + chrome.dy),
+  }
+}
+
+function screenCoordsFor(
+  x: number,
+  y: number,
+  explicitX?: number,
+  explicitY?: number,
+): { readonly screenX: number; readonly screenY: number } {
+  if (
+    typeof explicitX === "number" &&
+    Number.isFinite(explicitX) &&
+    typeof explicitY === "number" &&
+    Number.isFinite(explicitY)
+  ) {
+    return { screenX: Math.round(explicitX), screenY: Math.round(explicitY) }
+  }
+  let cur: Window = window
+  let offsetX = 0
+  let offsetY = 0
+  let reachedTop = true
+  for (let depth = 0; depth < 16; depth++) {
+    let parent: Window | null = null
+    try {
+      parent = cur.parent ?? null
+    } catch {
+      reachedTop = false
+      break
+    }
+    if (!parent || parent === cur) break
+    try {
+      const frameEl = cur.frameElement as (Element & { clientLeft?: number; clientTop?: number }) | null
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") {
+        reachedTop = false
+        break
+      }
+      const rect = frameEl.getBoundingClientRect()
+      const parentCs = typeof parent.getComputedStyle === "function" ? parent.getComputedStyle(frameEl) : null
+      const borderLeft = parentCs ? parseFloat(parentCs.borderLeftWidth) || 0 : frameEl.clientLeft || 0
+      const borderTop = parentCs ? parseFloat(parentCs.borderTopWidth) || 0 : frameEl.clientTop || 0
+      const padLeft = parentCs ? parseFloat(parentCs.paddingLeft) || 0 : 0
+      const padTop = parentCs ? parseFloat(parentCs.paddingTop) || 0 : 0
+      offsetX += rect.left + borderLeft + padLeft
+      offsetY += rect.top + borderTop + padTop
+      // Confirm parent viewport metrics are readable (same-origin check).
+      void parent.innerWidth
+      cur = parent
+    } catch {
+      reachedTop = false
+      break
+    }
+  }
+  if (!reachedTop) {
+    // Cross-origin frame without driver-supplied screen coords: never subtract iframe inner size from top outer size.
+    return {
+      screenX: Math.round((Number(window.screenX) || 0) + offsetX + x),
+      screenY: Math.round((Number(window.screenY) || 0) + offsetY + y),
+    }
+  }
+  const chrome = chromeOffsetFor(cur)
+  return {
+    screenX: Math.round((Number(cur.screenX) || 0) + chrome.dx + offsetX + x),
+    screenY: Math.round((Number(cur.screenY) || 0) + chrome.dy + offsetY + y),
+  }
+}
+
+export function markValueInputSelected(target: Element | null) {
+  selectAllTarget = isValueTextInput(target) ? target : null
+}
+
+export function clearSelectAllTarget() {
+  selectAllTarget = null
 }
 
 export function resetInputState() {
@@ -334,9 +426,7 @@ export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null 
   const el = hitElement(p.x, p.y)
   if (!el) return { iframe: null }
   const mods = modFlags(p.modifiers)
-  const chrome = windowChromeOffset()
-  const screenX = Math.round((window.screenX || 0) + chrome.dx + p.x)
-  const screenY = Math.round((window.screenY || 0) + chrome.dy + p.y)
+  const { screenX, screenY } = screenCoordsFor(p.x, p.y, p.screenX, p.screenY)
   const base = {
     bubbles: true,
     cancelable: true,
@@ -462,9 +552,9 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
     return { ok: false, code: "unsupported", reason: "focused element is not editable" }
   }
   if (isValueTextInput(target)) {
-    const prev = target.value ?? ""
-    const nextValue = selectAllTarget === target ? text : prev + text
-    return applyValueTextControlEdit(target, "insertText", text, nextValue)
+    return applyValueTextControlEdit(target, "insertText", text, (prev, wasSelectAll) =>
+      wasSelectAll ? text : prev + text,
+    )
   }
   if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
     return applyTextControlEdit(target, "insertText", text, (_prev, start, end) => ({
@@ -545,11 +635,13 @@ export function handleKey(k: KeyPayload): InputOutcome {
 
   if (k.key === "Backspace") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
-      if (target.disabled || target.readOnly) return { ok: true }
+      if (target.disabled || target.readOnly) {
+        return { ok: false, code: "unsupported", reason: "control is disabled or read-only" }
+      }
       if (isValueTextInput(target)) {
-        const prev = target.value ?? ""
-        const nextValue = selectAllTarget === target ? "" : prev.slice(0, Math.max(0, prev.length - 1))
-        return applyValueTextControlEdit(target, "deleteContentBackward", null, nextValue)
+        return applyValueTextControlEdit(target, "deleteContentBackward", null, (prev, wasSelectAll) =>
+          wasSelectAll ? "" : prev.slice(0, Math.max(0, prev.length - 1)),
+        )
       }
       return applyTextControlEdit(target, "deleteContentBackward", null, (_prev, start, end) => ({
         rangeStart: end > start ? start : Math.max(0, start - 1),
@@ -570,11 +662,13 @@ export function handleKey(k: KeyPayload): InputOutcome {
 
   if (k.key === "Delete") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
-      if (target.disabled || target.readOnly) return { ok: true }
+      if (target.disabled || target.readOnly) {
+        return { ok: false, code: "unsupported", reason: "control is disabled or read-only" }
+      }
       if (isValueTextInput(target)) {
-        const prev = target.value ?? ""
-        const nextValue = selectAllTarget === target ? "" : prev
-        return applyValueTextControlEdit(target, "deleteContentForward", null, nextValue)
+        return applyValueTextControlEdit(target, "deleteContentForward", null, (prev, wasSelectAll) =>
+          wasSelectAll ? "" : prev,
+        )
       }
       return applyTextControlEdit(target, "deleteContentForward", null, (prev, start, end) => ({
         rangeStart: start,
@@ -619,8 +713,22 @@ export function handleKey(k: KeyPayload): InputOutcome {
     selectAllTarget = null
   }
 
-  if (k.text && k.text.length > 0 && !mods.ctrlKey && !mods.metaKey && !mods.altKey && isEditableElement(target)) {
-    return insertIntoEditable(target, k.text)
+  if (k.text && k.text.length > 0 && !mods.ctrlKey && !mods.metaKey && !mods.altKey) {
+    if (isEditableElement(target)) {
+      return insertIntoEditable(target, k.text)
+    }
+    if (isInstance(target, globalThis.HTMLTextAreaElement)) {
+      return { ok: false, code: "unsupported", reason: "control is disabled or read-only" }
+    }
+    if (isInstance(target, globalThis.HTMLInputElement)) {
+      const t = (target.type || "text").toLowerCase()
+      if (target.disabled || target.readOnly || SELECTION_TEXT_INPUT_TYPES.has(t) || VALUE_TEXT_INPUT_TYPES.has(t)) {
+        return { ok: false, code: "unsupported", reason: "control is disabled or read-only" }
+      }
+      if (t !== "button" && t !== "submit" && t !== "reset" && t !== "checkbox" && t !== "radio" && t !== "image") {
+        return { ok: false, code: "unsupported", reason: "control does not support synthetic text editing" }
+      }
+    }
   }
   return { ok: true }
 }
@@ -634,13 +742,20 @@ export function handleDrag(d: DragPayload): { readonly outcome: "dropped" | "not
     draggable = draggable.parentElement
   }
   if (!draggable || !(draggable as HTMLElement).draggable) {
+    const hasFrameOrigin =
+      typeof d.frameScreenX === "number" &&
+      Number.isFinite(d.frameScreenX) &&
+      typeof d.frameScreenY === "number" &&
+      Number.isFinite(d.frameScreenY)
+    const pt = (x: number, y: number) =>
+      hasFrameOrigin ? { x, y, screenX: d.frameScreenX! + x, screenY: d.frameScreenY! + y } : { x, y }
     dragging = true
     try {
-      handlePointer({ kind: "move", x: d.fromX, y: d.fromY, modifiers: d.modifiers })
-      handlePointer({ kind: "down", x: d.fromX, y: d.fromY, button: "left", clickCount: 1, modifiers: d.modifiers })
-      for (const s of d.steps || []) handlePointer({ kind: "move", x: s.x, y: s.y, modifiers: d.modifiers })
-      handlePointer({ kind: "move", x: d.toX, y: d.toY, modifiers: d.modifiers })
-      handlePointer({ kind: "up", x: d.toX, y: d.toY, button: "left", clickCount: 1, modifiers: d.modifiers, suppressClick: true })
+      handlePointer({ kind: "move", ...pt(d.fromX, d.fromY), modifiers: d.modifiers })
+      handlePointer({ kind: "down", ...pt(d.fromX, d.fromY), button: "left", clickCount: 1, modifiers: d.modifiers })
+      for (const s of d.steps || []) handlePointer({ kind: "move", ...pt(s.x, s.y), modifiers: d.modifiers })
+      handlePointer({ kind: "move", ...pt(d.toX, d.toY), modifiers: d.modifiers })
+      handlePointer({ kind: "up", ...pt(d.toX, d.toY), button: "left", clickCount: 1, modifiers: d.modifiers, suppressClick: true })
     } finally {
       dragging = false
     }
