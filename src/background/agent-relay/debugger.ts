@@ -18,6 +18,7 @@ const REPLAYABLE = /^\w+\.(enable|disable|get[A-Z]\w*|describeNode|captureScreen
 /** A chrome.debugger command waiting on Chrome, which drops its callback when the debugger detaches. */
 type Inflight = { sessionId?: string; reject: (error: Error) => void }
 type Recovery = { ok: boolean; error?: unknown }
+const canceled = (): Recovery => ({ ok: false, error: new Error("Canceled by user.") })
 
 // about:blank with a fragment crashes Chrome and Vivaldi when navigated through CDP; the fragment means nothing on
 // about:blank, so send plain about:blank instead. The current page isn't checked, and url spelling varies.
@@ -32,23 +33,46 @@ function aboutBlankNavigation(url: string): string {
 }
 
 export function createRelayDebugger(
-  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget" | "send">,
+  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget" | "send"> &
+    Partial<Pick<RelayContext, "badgesChanged">>,
 ) {
   const isWaiting = (tabId: number) => deps.pageStatuses.get(tabId)?.state === "waiting"
   const inflight = new Map<number, Set<Inflight>>()
   const recovering = new Map<number, Promise<Recovery>>()
-  /** Why each tab's debugger last detached, so a detach the user asked for (canceled_by_user) isn't undone. */
-  const detachReasons = new Map<number, string>()
+  /** Per-tab attachment lifetime; aborted on user cancel so in-flight recoveries never reattach after a disconnect. */
+  const sessions = new Map<number, AbortController>()
+  const isCanceled = (tabId: number) => sessions.get(tabId)?.signal.aborted === true
+  const currentSignal = (tabId: number): AbortSignal => {
+    let controller = sessions.get(tabId)
+    if (!controller) {
+      controller = new AbortController()
+      sessions.set(tabId, controller)
+    }
+    return controller.signal
+  }
+  const onAttached = (tabId: number) => {
+    sessions.set(tabId, new AbortController())
+  }
+  const forgetTab = (tabId: number) => {
+    sessions.delete(tabId)
+    recovering.delete(tabId)
+  }
+
   /** Attaches again to a tab whose debugger dropped, keeping why it failed. */
-  const attachAgain = (tabId: number): Promise<Recovery> =>
-    DebuggerHub.attach(tabId).then(
-      () => {
+  const attachAgain = (tabId: number, signal = currentSignal(tabId)): Promise<Recovery> => {
+    if (signal.aborted) return Promise.resolve(canceled())
+    return DebuggerHub.attach(tabId).then(
+      async () => {
+        if (signal.aborted) {
+          if (isCanceled(tabId)) await DebuggerHub.detach(tabId)
+          return canceled()
+        }
         // Focus emulation is the relay's to set (it knows which tab the user is looking at); forcing it on here would
         // leave a background tab reporting document.hidden and document.hasFocus() as if it were the active one.
-        detachReasons.delete(tabId)
         if (!deps.relayTabs.has(tabId)) {
           deps.relayTabs.add(tabId)
           deps.notify()
+          deps.badgesChanged?.()
         }
         return { ok: true }
       },
@@ -57,13 +81,17 @@ export function createRelayDebugger(
         return { ok: false, error }
       },
     )
+  }
   /** Re-attaches the relay to a tab whose debugger dropped; true when it is attached again. */
-  const reattach = (tabId: number) => attachAgain(tabId).then((recovery) => recovery.ok)
+  const reattach = (tabId: number, signal = currentSignal(tabId)) =>
+    attachAgain(tabId, signal).then((recovery) => recovery.ok)
 
-  const evictForeignFrames = async (tabId: number) => {
+  const evictForeignFrames = async (tabId: number, signal?: AbortSignal) => {
+    if (signal?.aborted) return
+    const active = signal ? () => !signal.aborted : undefined
     // A tab the page-status script isn't in yet gets it injected first.
     const result: unknown = await withTimeout(
-      PageScripts.send(tabId, { action: "evict-extension-frames" }).catch(() => undefined),
+      PageScripts.send(tabId, { action: "evict-extension-frames" }, active).catch(() => undefined),
       EVICT_TIMEOUT,
     )
     const removed = isJsonObject(result) && typeof result.removed === "number" ? result.removed : 0
@@ -71,11 +99,16 @@ export function createRelayDebugger(
   }
 
   /** The tab outlived the detach: attach again and say where it ended up, instead of reporting it closed. */
-  const navigateDetached = async (tabId: number, error: unknown): Promise<never> => {
-    if (!(await chrome.tabs.get(tabId).catch(() => undefined))) throw error
-    const reattached = await reattach(tabId)
+  const navigateDetached = async (tabId: number, error: unknown, signal: AbortSignal): Promise<never> => {
+    if (signal.aborted) throw error
+    if (!(await chrome.tabs.get(tabId).catch(() => undefined)) || signal.aborted) throw error
+    // Chrome's detach event can trail the failed command; one the user asked for is left alone.
+    await sleep(45)
+    if (signal.aborted) throw error
+    const reattached = await reattach(tabId, signal)
+    if (signal.aborted) throw error
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    if (!tab) throw error
+    if (!tab || signal.aborted) throw error
     deps.log.add("cdp.navigateDetached", { tabId, reattached, status: tab.status ?? "" })
     throw new Error(`${NAVIGATE_DETACHED}${tab.pendingUrl ?? tab.url ?? ""}`)
   }
@@ -86,22 +119,25 @@ export function createRelayDebugger(
    * refuses the attach because of a foreign extension frame does it evict and retry. A detach mid-command reaches
    * both the command that failed and the onDetach handler, so concurrent recoveries of a tab share one run.
    */
-  const recoverTab = (tabId: number, options?: { evictFirst?: boolean }): Promise<Recovery> => {
-    const evictFirst = options?.evictFirst ?? false
+  const recoverTab = (tabId: number, options?: { evictFirst?: boolean; signal?: AbortSignal }): Promise<Recovery> => {
+    const signal = options?.signal ?? currentSignal(tabId)
+    if (signal.aborted) return Promise.resolve(canceled())
     const running = recovering.get(tabId)
     if (running) return running
-    const work = (async () => {
-      if (evictFirst) {
-        await evictForeignFrames(tabId)
-        await sleep(45)
-        return attachAgain(tabId)
-      }
-      const first = await attachAgain(tabId)
-      if (first.ok || !ATTACH_REFUSED.test(text(first.error))) return first
-      await evictForeignFrames(tabId)
+    const evictAndAttach = async (): Promise<Recovery> => {
+      await evictForeignFrames(tabId, signal)
+      if (signal.aborted) return canceled()
       await sleep(45)
-      return attachAgain(tabId)
-    })().finally(() => recovering.delete(tabId))
+      return attachAgain(tabId, signal)
+    }
+    const work = (async () => {
+      if (options?.evictFirst) return evictAndAttach()
+      const first = await attachAgain(tabId, signal)
+      if (first.ok || signal.aborted || !ATTACH_REFUSED.test(text(first.error))) return first
+      return evictAndAttach()
+    })().finally(() => {
+      if (recovering.get(tabId) === work) recovering.delete(tabId)
+    })
     recovering.set(tabId, work)
     return work
   }
@@ -111,7 +147,12 @@ export function createRelayDebugger(
    * relay to wait out its timeout. A child session's detach fails only that session's commands.
    */
   const onDetached = (tabId: number, sessionId?: string, reason?: string) => {
-    if (sessionId === undefined && reason !== undefined) detachReasons.set(tabId, reason)
+    if (sessionId === undefined && reason !== undefined && reason !== "target_closed") {
+      const controller = sessions.get(tabId) ?? new AbortController()
+      sessions.set(tabId, controller)
+      controller.abort()
+      recovering.delete(tabId)
+    }
     for (const entry of inflight.get(tabId) ?? []) {
       if (sessionId === undefined || entry.sessionId === sessionId) entry.reject(new Error("Detached while handling command."))
     }
@@ -125,6 +166,7 @@ export function createRelayDebugger(
     const navigateUrl = method === "Page.navigate" && typeof cdpParams?.url === "string" ? aboutBlankNavigation(cdpParams.url) : undefined
     const sendParams = navigateUrl !== undefined && navigateUrl !== cdpParams?.url ? { ...cdpParams, url: navigateUrl } : cdpParams
     const debuggee = sessionId ? { tabId, sessionId } : { tabId }
+    const signal = currentSignal(tabId)
     const call = () =>
       new Promise<JsonObject>((resolve, reject) => {
         const tracked = inflight.get(tabId) ?? new Set<Inflight>()
@@ -155,32 +197,36 @@ export function createRelayDebugger(
     try {
       return await call()
     } catch (error) {
-      if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error))) return navigateDetached(tabId, error)
+      if (signal.aborted) throw error
+      if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error)))
+        return navigateDetached(tabId, error, signal)
       const foreign = FOREIGN_FRAME.test(text(error))
       // Another extension's UI taking focus (an autofill menu on a field being filled) detaches the debugger mid-command.
       const detached = !foreign && sessionId === undefined && DETACHED_COMMAND.test(text(error))
       // Never evict another extension's UI (e.g. 1Password passkey prompt) while waiting on the user.
       if ((!foreign && !detached) || isWaiting(tabId)) throw error
       // A closed tab detaches the same way, and stays reported as such.
-      if (detached && !(await chrome.tabs.get(tabId).catch(() => undefined))) throw error
       if (detached) {
+        if (!(await chrome.tabs.get(tabId).catch(() => undefined)) || signal.aborted) throw error
         // Chrome's detach event can trail the failed command; one the user asked for is left alone.
         await sleep(45)
-        if ((detachReasons.get(tabId) ?? "target_closed") !== "target_closed") throw error
+        if (signal.aborted) throw error
       }
       // Chrome refuses a command on a foreign frame before running it, so that one can always go again.
       const replay = foreign || REPLAYABLE.test(method)
       let refused: unknown
       for (let attempt = 0; attempt < (detached ? 1 : 2); attempt++) {
+        if (signal.aborted) throw error
         deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error), replay })
-        const recovery = await recoverTab(tabId, { evictFirst: foreign })
+        const recovery = await recoverTab(tabId, { evictFirst: foreign, signal })
+        if (signal.aborted) throw error
         if (!recovery.ok && ATTACH_REFUSED.test(text(recovery.error))) refused = recovery.error
         // The tab is attached again (or why it can't be is known); whether the command ran is the caller's to find out.
         if (!replay) throw refused ?? (recovery.ok ? new Error(`${method} ${INTERRUPTED_COMMAND}`) : error)
         try {
           return await call()
         } catch (retryError) {
-          if (!FOREIGN_FRAME.test(text(retryError))) throw refused ?? retryError
+          if (signal.aborted || !FOREIGN_FRAME.test(text(retryError))) throw refused ?? retryError
         }
       }
       // The page keeps a frame the debugger cannot get past; navigating without it still works.
@@ -201,18 +247,22 @@ export function createRelayDebugger(
    * password managers (e.g. 1Password passkey prompts) can finish; the relay reattaches once the user continues.
    */
   const recover = async (tabId: number, reason: string) => {
+    const signal = currentSignal(tabId)
+    if (signal.aborted) return
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (signal.aborted) return
     if (tab && isWaiting(tabId)) {
       deps.log.add("debugger.deferred", { tabId, reason })
       deps.send({ method: "debugger.detached", params: { tabId, reason, waiting: true } })
       return
     }
-    const kept = tab ? (await recoverTab(tabId, { evictFirst: false })).ok : false
+    const kept = tab ? (await recoverTab(tabId, { evictFirst: false, signal })).ok : false
+    if (signal.aborted) return
     if (!kept) deps.forget(tabId)
     deps.log.add("debugger.recovered", { tabId, ok: kept })
     // A new attachment starts with no domains enabled: the relay sets the tab up again when it's told so.
     deps.send({ method: "debugger.detached", params: { tabId, reason, ...(kept ? { reattached: true } : {}) } })
   }
 
-  return { sendCommand, reattach, evictForeignFrames, recover, onDetached }
+  return { sendCommand, reattach, evictForeignFrames, recover, onDetached, onAttached, isCanceled, forgetTab }
 }

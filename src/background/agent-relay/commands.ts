@@ -118,6 +118,8 @@ export function createRelayCommands(
   ctx: RelayContext,
   ops: {
     readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
+    readonly onAttached: (tabId: number) => void
+    readonly isCanceled: (tabId: number) => boolean
     readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -150,7 +152,11 @@ export function createRelayCommands(
       await HandoffNotice.sync(tabId, page, sessionName)
       // A newer status arrived meanwhile; its own delivery, queued behind this one, sends it.
       if (ctx.pageStatuses.get(tabId) !== page) return
-      await PageScripts.send(tabId, { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) })
+      await PageScripts.send(
+        tabId,
+        { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) },
+        () => ctx.pageStatuses.get(tabId) === page,
+      )
     })
     const settled = run.catch(() => undefined)
     pageDeliveries.set(tabId, settled)
@@ -171,6 +177,7 @@ export function createRelayCommands(
         return {}
       case "debugger.attach": {
         const tabId = number(params, "tabId")
+        ops.onAttached(tabId)
         TabCleanup.touch(tabId)
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
@@ -186,6 +193,7 @@ export function createRelayCommands(
         else await TabCleanup.setReleased(tabId, false)
         ctx.relayTabs.add(tabId)
         ctx.notify()
+        ctx.badgesChanged()
         const tab = await chrome.tabs.get(tabId).catch(() => undefined)
         ops.noteTabActive(tab)
         return tab ? { active: tab.active === true } : {}
@@ -334,6 +342,8 @@ export function createRelayCommands(
         const tabId = number(params, "tabId")
         const page = pageStatusFromJson(params?.status)
         if (!page) throw new Error("Invalid page status")
+        // A stale status from before the relay processed a user cancel must not restore an overlay on a disconnected tab.
+        if (ops.isCanceled(tabId)) return {}
         const wasWaiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
         ctx.pageStatuses.set(tabId, page)
         // An execute starting or ending counts as use, so idle time runs from the end of the last one.
@@ -458,5 +468,5 @@ export function createRelayCommands(
     current.send(serialized)
   }
 
-  return { handle }
+  return { handle, deliverPageStatus }
 }
