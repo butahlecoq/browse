@@ -8,6 +8,7 @@
 
 import { ffBrowser, hasFfBrowser, type BrowserMessageSender } from "../browser"
 import {
+  deepActiveElement,
   handleDrag,
   handleKey,
   handlePointer,
@@ -418,7 +419,7 @@ export function createContentDispatcher() {
       }
 
       case "insertText": {
-        const target = document.activeElement || document.body || document.documentElement
+        const target = deepActiveElement()
         const outcome = insertIntoEditable(target, typeof payload.text === "string" ? payload.text : "")
         if (!outcome.ok) throw codedError(outcome.code || "unsupported", outcome.reason || "insertText failed")
         return outcome

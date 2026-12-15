@@ -317,7 +317,10 @@ async function main(): Promise<number> {
             probeServer.resetHeaders()
             await execInTab(tab, `await page.goto(${JSON.stringify(probeServer.url)}, { waitUntil: "load" }); await page.locator('#ready[data-ready="1"]').waitFor()`)
             // Isolated-world evaluate BEFORE any user input to test userActivation leak.
-            await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
+            // Firefox WebExtension intentionally refuses arbitrary isolated-world eval for security.
+            if (browser.protocol !== "firefox-webext") {
+              await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
+            }
             // Realistic interaction across mouse, typing, fill, select, drag, and wheel.
             await execInTab(tab, `
               const box = async (selector) => (await page.locator(selector).boundingBox())
@@ -427,7 +430,7 @@ async function main(): Promise<number> {
                   let navigationError = null
                   const response = await page.goto(${JSON.stringify(site.url)}, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((error) => { navigationError = error.message; return null })
                   await page.waitForTimeout(${waitMs})
-                  const verdict = await page.evaluate(async () => { ${site.extract} }).catch((error) => ({ extractError: error.message }))
+                  const verdict = await page.evaluate(async () => { ${site.extract} }${browser.protocol === "firefox-webext" ? ", undefined, false" : ""}).catch((error) => ({ extractError: error.message }))
                   const shot = files.path(${JSON.stringify(`stealth-${key}-${site.id}.png`)})
                   await page.screenshot({ path: shot, fullPage: false }).catch(() => {})
                   return { status: response ? response.status() : null, finalUrl: page.url(), title: await page.title().catch(() => ""), navigationError, verdict, screenshot: shot }

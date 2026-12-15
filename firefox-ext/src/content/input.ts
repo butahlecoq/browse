@@ -38,15 +38,21 @@ export type InputOutcome = {
 }
 
 let lastHoverEl: Element | null = null
+let lastClientX: number | null = null
+let lastClientY: number | null = null
 let buttonsMask = 0
 let pressedTarget: Element | null = null
 let pressedButton: number | null = null
 let dragging = false
+let selectAllTarget: HTMLInputElement | null = null
 
 /** Per HTML Living Standard, only these `<input>` types support Selection API (`selectionStart`/`selectionEnd`/`setRangeText`)
- *  and plain un-sanitized string editing. Controls like `email`, `number`, `date`, `time`, `month`, `week`,
- *  `datetime-local`, `range`, `color`, `file`, etc. are explicitly rejected rather than silently sanitized. */
+ *  and plain un-sanitized string editing. */
 const SELECTION_TEXT_INPUT_TYPES = new Set(["text", "search", "url", "tel", "password"])
+
+/** HTML5 text-entry `<input>` types that forbid the Selection API (`selectionStart`/`setRangeText`)
+ *  and therefore edit through the native `HTMLInputElement.prototype.value` setter with post-write verification. */
+const VALUE_TEXT_INPUT_TYPES = new Set(["email", "number"])
 
 function modFlags(bits?: number) {
   const b = bits || 0
@@ -120,6 +126,18 @@ function hitElement(x: number, y: number): Element | null {
   return document.elementFromPoint(x, y) || document.body || document.documentElement
 }
 
+export function deepActiveElement(): Element | null {
+  let el: Element | null = document.activeElement
+  const seen = new Set<Element>()
+  while (el && !seen.has(el)) {
+    seen.add(el)
+    const next = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot?.activeElement ?? null
+    if (!next) break
+    el = next
+  }
+  return el || document.body || document.documentElement
+}
+
 function isSelectionTextInput(target: Element | null): target is HTMLInputElement | HTMLTextAreaElement {
   if (!target) return false
   if (isInstance(target, globalThis.HTMLInputElement)) {
@@ -133,13 +151,78 @@ function isSelectionTextInput(target: Element | null): target is HTMLInputElemen
   return false
 }
 
+function isValueTextInput(target: Element | null): target is HTMLInputElement {
+  if (!target || !isInstance(target, globalThis.HTMLInputElement)) return false
+  if (target.disabled || target.readOnly) return false
+  const t = (target.type || "text").toLowerCase()
+  return VALUE_TEXT_INPUT_TYPES.has(t)
+}
+
 function isEditableElement(target: Element | null): target is HTMLElement {
   if (!target) return false
-  if (isSelectionTextInput(target)) return true
+  if (isSelectionTextInput(target) || isValueTextInput(target)) return true
   if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
     return false
   }
   return Boolean((target as HTMLElement).isContentEditable)
+}
+
+function setNativeInputValue(target: HTMLInputElement, nextValue: string) {
+  const proto = globalThis.HTMLInputElement?.prototype
+  const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined
+  if (typeof setter === "function") {
+    setter.call(target, nextValue)
+  } else {
+    target.value = nextValue
+  }
+}
+
+function applyValueTextControlEdit(
+  target: HTMLInputElement,
+  inputType: string,
+  data: string | null,
+  nextValue: string,
+): InputOutcome {
+  if (!isValueTextInput(target)) {
+    return { ok: false, code: "unsupported", reason: "control does not support synthetic text editing" }
+  }
+  const bi = new InputEvent("beforeinput", {
+    ...(data !== null ? { data } : {}),
+    inputType,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  })
+  if (!target.dispatchEvent(bi)) {
+    return { ok: false, code: "refused", reason: `${inputType} cancelled by beforeinput` }
+  }
+  selectAllTarget = null
+  const prev = target.value ?? ""
+  if (nextValue === prev) {
+    return { ok: true }
+  }
+  try {
+    setNativeInputValue(target, nextValue)
+  } catch {
+    return { ok: false, code: "unsupported", reason: `control rejected ${inputType}` }
+  }
+  if (target.value !== nextValue) {
+    // Browser sanitized, truncated, or rejected the mutation (e.g. non-numeric value or partial "." / "-"):
+    // revert to prev and fail honestly.
+    try {
+      setNativeInputValue(target, prev)
+    } catch {}
+    return { ok: false, code: "unsupported", reason: `control value did not match intended ${inputType}` }
+  }
+  target.dispatchEvent(
+    new InputEvent("input", {
+      ...(data !== null ? { data } : {}),
+      inputType,
+      bubbles: true,
+      composed: true,
+    }),
+  )
+  return { ok: true }
 }
 
 function applyTextControlEdit(
@@ -184,20 +267,21 @@ function applyTextControlEdit(
   const clampedStart = Math.min(start, prev.length)
   const clampedEnd = Math.min(end, prev.length)
   const { rangeStart, rangeEnd, replacement } = plan(prev, clampedStart, clampedEnd)
+  if (rangeStart === rangeEnd && replacement.length === 0) {
+    return { ok: true }
+  }
   const expected = prev.slice(0, rangeStart) + replacement + prev.slice(rangeEnd)
-  if (rangeStart !== rangeEnd || replacement.length > 0) {
+  try {
+    target.setRangeText(replacement, rangeStart, rangeEnd, "end")
+  } catch {
+    return { ok: false, code: "unsupported", reason: `control rejected ${inputType}` }
+  }
+  if (target.value !== expected) {
+    // Browser sanitized, truncated, or rejected the mutation: revert and fail honestly.
     try {
-      target.setRangeText(replacement, rangeStart, rangeEnd, "end")
-    } catch {
-      return { ok: false, code: "unsupported", reason: `control rejected ${inputType}` }
-    }
-    if (target.value !== expected) {
-      // Browser sanitized, truncated, or rejected the mutation: revert and fail honestly.
-      try {
-        target.value = prev
-      } catch {}
-      return { ok: false, code: "unsupported", reason: `control value did not match intended ${inputType}` }
-    }
+      target.value = prev
+    } catch {}
+    return { ok: false, code: "unsupported", reason: `control value did not match intended ${inputType}` }
   }
   target.dispatchEvent(
     new InputEvent("input", {
@@ -225,20 +309,34 @@ function scrollNearest(el: Element | null, dx: number, dy: number) {
   window.scrollBy(dx, dy)
 }
 
+function windowChromeOffset(): { readonly dx: number; readonly dy: number } {
+  const outerW = Number(window.outerWidth) || 0
+  const innerW = Number(window.innerWidth) || 0
+  const outerH = Number(window.outerHeight) || 0
+  const innerH = Number(window.innerHeight) || 0
+  const chromeX = Math.max(0, (outerW - innerW) / 2)
+  const chromeY = Math.max(0, outerH - innerH - chromeX)
+  return { dx: Math.round(chromeX), dy: Math.round(chromeY) }
+}
+
 export function resetInputState() {
   lastHoverEl = null
+  lastClientX = null
+  lastClientY = null
   buttonsMask = 0
   pressedTarget = null
   pressedButton = null
   dragging = false
+  selectAllTarget = null
 }
 
 export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null } {
   const el = hitElement(p.x, p.y)
   if (!el) return { iframe: null }
   const mods = modFlags(p.modifiers)
-  const screenX = (window.screenX || 0) + p.x
-  const screenY = (window.screenY || 0) + p.y
+  const chrome = windowChromeOffset()
+  const screenX = Math.round((window.screenX || 0) + chrome.dx + p.x)
+  const screenY = Math.round((window.screenY || 0) + chrome.dy + p.y)
   const base = {
     bubbles: true,
     cancelable: true,
@@ -252,33 +350,40 @@ export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null 
   }
 
   if (p.kind === "move") {
+    const movementX = lastClientX === null ? 0 : Math.round(p.x - lastClientX)
+    const movementY = lastClientY === null ? 0 : Math.round(p.y - lastClientY)
+    lastClientX = p.x
+    lastClientY = p.y
+    const pressure = buttonsMask ? 0.5 : 0
+    const hoverPtr = { ...base, pointerId: 1, pointerType: "mouse", isPrimary: true, button: -1, buttons: buttonsMask, pressure }
     if (lastHoverEl && lastHoverEl !== el) {
       try {
-        lastHoverEl.dispatchEvent(new PointerEvent("pointerout", { ...base, pointerId: 1, pointerType: "mouse", buttons: buttonsMask }))
+        lastHoverEl.dispatchEvent(new PointerEvent("pointerout", hoverPtr))
         lastHoverEl.dispatchEvent(new MouseEvent("mouseout", { ...base, buttons: buttonsMask }))
-        lastHoverEl.dispatchEvent(new PointerEvent("pointerleave", { ...base, bubbles: false, pointerId: 1, pointerType: "mouse", buttons: buttonsMask }))
+        lastHoverEl.dispatchEvent(new PointerEvent("pointerleave", { ...hoverPtr, bubbles: false }))
         lastHoverEl.dispatchEvent(new MouseEvent("mouseleave", { ...base, bubbles: false, buttons: buttonsMask }))
       } catch {}
     }
     if (el !== lastHoverEl) {
-      el.dispatchEvent(new PointerEvent("pointerover", { ...base, pointerId: 1, pointerType: "mouse", buttons: buttonsMask }))
+      el.dispatchEvent(new PointerEvent("pointerover", hoverPtr))
       el.dispatchEvent(new MouseEvent("mouseover", { ...base, buttons: buttonsMask }))
-      el.dispatchEvent(new PointerEvent("pointerenter", { ...base, bubbles: false, pointerId: 1, pointerType: "mouse", buttons: buttonsMask }))
+      el.dispatchEvent(new PointerEvent("pointerenter", { ...hoverPtr, bubbles: false }))
       el.dispatchEvent(new MouseEvent("mouseenter", { ...base, bubbles: false, buttons: buttonsMask }))
       lastHoverEl = el
     }
-    el.dispatchEvent(new PointerEvent("pointermove", { ...base, pointerId: 1, pointerType: "mouse", buttons: buttonsMask, pressure: buttonsMask ? 0.5 : 0 }))
-    el.dispatchEvent(new MouseEvent("mousemove", { ...base, buttons: buttonsMask }))
+    el.dispatchEvent(new PointerEvent("pointermove", { ...hoverPtr, movementX, movementY }))
+    el.dispatchEvent(new MouseEvent("mousemove", { ...base, buttons: buttonsMask, movementX, movementY }))
     return { ok: true }
   }
 
   if (p.kind === "down") {
+    selectAllTarget = null
     const btn = buttonIndex(p.button)
     buttonsMask |= buttonBit(p.button)
     pressedTarget = el
     pressedButton = btn
     const detail = p.clickCount || 1
-    el.dispatchEvent(new PointerEvent("pointerdown", { ...base, pointerId: 1, pointerType: "mouse", button: btn, buttons: buttonsMask, pressure: 0.5 }))
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...base, pointerId: 1, pointerType: "mouse", isPrimary: true, button: btn, buttons: buttonsMask, pressure: 0.5 }))
     const md = new MouseEvent("mousedown", { ...base, button: btn, buttons: buttonsMask, detail })
     if (el.dispatchEvent(md)) {
       const focusTarget = focusableAncestor(el)
@@ -298,7 +403,7 @@ export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null 
     const samePress = pressedTarget === el && pressedButton === btn
     pressedTarget = null
     pressedButton = null
-    el.dispatchEvent(new PointerEvent("pointerup", { ...base, pointerId: 1, pointerType: "mouse", button: btn, buttons: buttonsMask, pressure: 0 }))
+    el.dispatchEvent(new PointerEvent("pointerup", { ...base, pointerId: 1, pointerType: "mouse", isPrimary: true, button: btn, buttons: buttonsMask, pressure: 0 }))
     el.dispatchEvent(new MouseEvent("mouseup", { ...base, button: btn, buttons: buttonsMask, detail }))
     if (btn === 0) {
       // Only dispatch click when release lands on the pressed target and not during a drag sequence.
@@ -350,8 +455,16 @@ function keyCodeFor(key: string): number {
 }
 
 export function insertIntoEditable(target: Element | null, text: string): InputOutcome {
+  if (selectAllTarget && selectAllTarget !== target) {
+    selectAllTarget = null
+  }
   if (!isEditableElement(target)) {
     return { ok: false, code: "unsupported", reason: "focused element is not editable" }
+  }
+  if (isValueTextInput(target)) {
+    const prev = target.value ?? ""
+    const nextValue = selectAllTarget === target ? text : prev + text
+    return applyValueTextControlEdit(target, "insertText", text, nextValue)
   }
   if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
     return applyTextControlEdit(target, "insertText", text, (_prev, start, end) => ({
@@ -379,8 +492,11 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
 }
 
 export function handleKey(k: KeyPayload): InputOutcome {
-  const target = document.activeElement || document.body || document.documentElement
+  const target = deepActiveElement()
   if (!target) return { ok: true }
+  if (selectAllTarget && selectAllTarget !== target) {
+    selectAllTarget = null
+  }
   const mods = modFlags(k.modifiers)
   const kc = keyCodeFor(k.key)
   const init = {
@@ -400,15 +516,21 @@ export function handleKey(k: KeyPayload): InputOutcome {
   if (!target.dispatchEvent(new KeyboardEvent("keydown", init))) return { ok: true }
 
   if (k.key === "Tab") {
+    selectAllTarget = null
     return { ok: false, code: "unsupported", reason: "Tab focus traversal requires native browser input" }
   }
 
   if ((mods.metaKey || mods.ctrlKey) && (k.key === "a" || k.key === "A")) {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
-      if (!isSelectionTextInput(target)) {
-        return { ok: false, code: "unsupported", reason: "control does not support text selection" }
+      if (isSelectionTextInput(target)) {
+        target.select()
+        return { ok: true }
       }
-      target.select()
+      if (isValueTextInput(target)) {
+        selectAllTarget = target
+        return { ok: true }
+      }
+      return { ok: false, code: "unsupported", reason: "control does not support text selection" }
     } else if ((target as HTMLElement).isContentEditable) {
       const range = document.createRange()
       range.selectNodeContents(target)
@@ -424,6 +546,11 @@ export function handleKey(k: KeyPayload): InputOutcome {
   if (k.key === "Backspace") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
       if (target.disabled || target.readOnly) return { ok: true }
+      if (isValueTextInput(target)) {
+        const prev = target.value ?? ""
+        const nextValue = selectAllTarget === target ? "" : prev.slice(0, Math.max(0, prev.length - 1))
+        return applyValueTextControlEdit(target, "deleteContentBackward", null, nextValue)
+      }
       return applyTextControlEdit(target, "deleteContentBackward", null, (_prev, start, end) => ({
         rangeStart: end > start ? start : Math.max(0, start - 1),
         rangeEnd: end,
@@ -444,6 +571,11 @@ export function handleKey(k: KeyPayload): InputOutcome {
   if (k.key === "Delete") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
       if (target.disabled || target.readOnly) return { ok: true }
+      if (isValueTextInput(target)) {
+        const prev = target.value ?? ""
+        const nextValue = selectAllTarget === target ? "" : prev
+        return applyValueTextControlEdit(target, "deleteContentForward", null, nextValue)
+      }
       return applyTextControlEdit(target, "deleteContentForward", null, (prev, start, end) => ({
         rangeStart: start,
         rangeEnd: end > start ? end : Math.min(prev.length, start + 1),
@@ -462,6 +594,7 @@ export function handleKey(k: KeyPayload): InputOutcome {
   }
 
   if (k.key === "Enter") {
+    selectAllTarget = null
     if (isInstance(target, globalThis.HTMLButtonElement) || isInstance(target, globalThis.HTMLAnchorElement)) {
       target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: window, detail: 1, ...mods }))
     } else if (isInstance(target, globalThis.HTMLInputElement) && target.form) {
@@ -472,6 +605,18 @@ export function handleKey(k: KeyPayload): InputOutcome {
       return insertIntoEditable(target, "\n")
     }
     return { ok: true }
+  }
+
+  if (
+    k.key === "ArrowLeft" ||
+    k.key === "ArrowRight" ||
+    k.key === "ArrowUp" ||
+    k.key === "ArrowDown" ||
+    k.key === "Home" ||
+    k.key === "End" ||
+    k.key === "Escape"
+  ) {
+    selectAllTarget = null
   }
 
   if (k.text && k.text.length > 0 && !mods.ctrlKey && !mods.metaKey && !mods.altKey && isEditableElement(target)) {

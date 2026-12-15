@@ -724,8 +724,8 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
     g.InputEvent = FakeEvent
 
     try {
-      // 1. email / number / date are rejected without mutating value
-      for (const type of ["email", "number", "date"]) {
+      // 1. non-text input types (date / range / file) are rejected without mutating value
+      for (const type of ["date", "range", "file"]) {
         const el = new FakeInput(type, "42", false)
         g.document = { activeElement: el, body: null, documentElement: null }
         expect(insertIntoEditable(el as unknown as Element, "abc").ok).toBe(false)
