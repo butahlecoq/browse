@@ -764,6 +764,17 @@ async fn capture_main(
 
 /// The compact snapshot; registers refs in the tab's state.
 pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
+    capture_snapshot(page, tab_state, options, false).await
+}
+
+/// A bounded observation for a navigation result. Share usable refs with
+/// explicit snapshots, but don't replace their diff/delta baseline.
+pub(crate) async fn preview(page: &Arc<TabPage>, tab_state: &PageTab) -> Result<String> {
+    let options = Options::from_args(&json!({"maxItems": 40, "frames": false, "timeout": 900}));
+    capture_snapshot(page, tab_state, &options, true).await
+}
+
+async fn capture_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options, preview: bool) -> Result<String> {
     if options.aria {
         return aria_snapshot(page, tab_state, options).await;
     }
@@ -829,7 +840,10 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         }
     }
     let captured_frame = std::sync::Mutex::new(scope.frame.clone());
-    let capture = if options.diff {
+    let capture = if preview {
+        let capture = capture_main(page, &scope, &captured_frame, &settings, deadline, true, false);
+        settle::preview(page, capture).await?
+    } else if options.diff {
         capture_main(page, &scope, &captured_frame, &settings, deadline, true, true).await?
     } else {
         let probe = settle::PageProbe { page, frame: (!scope.follows_main).then_some(scope.frame.as_str()) };
@@ -840,6 +854,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     };
     scope.frame = captured_frame.into_inner().unwrap();
     let main_frame = page.main_frame();
+    if preview && (scope.frame != main_frame || page.frame(&main_frame).map(|f| f.generation) != Some(document)) {
+        bail!("document changed during preview");
+    }
 
     let main = render_capture(&capture);
     // A find snapshot caps the matches it shows, not the lines it looks through: iframes get every line too.
@@ -1022,7 +1039,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline.
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
         refs.latest = Some(latest.clone());
-        if !settings.expand_navigation {
+        if !preview && !settings.expand_navigation {
             refs.baseline = Some(latest);
         }
         (rendered, lines, found, compatible_previous, use_diff, remember, merge)

@@ -168,12 +168,6 @@ pub(crate) fn json_output(value: Value) -> ToolOutput {
     ToolOutput::text(serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()))
 }
 
-pub(crate) fn result(base: Map<String, Value>, extra: Map<String, Value>) -> ToolOutput {
-    let mut out = base;
-    out.extend(extra);
-    json_output(Value::Object(out))
-}
-
 pub(crate) fn map(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -207,8 +201,42 @@ where
         }
     }
     let extra = aftermath::after(&c.ctx, &c.page, &before, options).await;
+    base.extend(extra);
+    finish_navigation(c, base).await
+}
+
+async fn finish_navigation(c: &Ctx, fields: Map<String, Value>) -> Result<ToolOutput> {
+    let value = Value::Object(fields);
+    let preview = if browse_core::NAVIGATION_PREVIEW.try_with(|_| ()).is_ok()
+        && value["navigated"] == true
+        && ["warning", "pending", "dialog", "challenge", "newTabs", "crashed"].iter().all(|k| value.get(k).is_none())
+    {
+        tokio::time::timeout(Duration::from_secs(1), navigation_preview(c, &value)).await.ok().flatten()
+    } else {
+        None
+    };
+    let mut output = json_output(value);
+    if let Some(text) = preview {
+        output.content.push(browse_core::Content::Text { text: format!("Snapshot:\n{text}") });
+    }
     c.page.release().await;
-    Ok(result(base, extra))
+    Ok(output)
+}
+
+async fn navigation_preview(c: &Ctx, result: &Value) -> Option<String> {
+    let page = &c.page;
+    let main = page.main_frame();
+    let generation = page.frame(&main)?.generation;
+    let current = || {
+        page.alive() && page.main_frame() == main && page.frame(&main).is_some_and(|f| f.generation == generation)
+            && page.dialog().is_none() && page.pending_navigation().is_none() && result["url"] == page.main_url()
+    };
+    let tab = c.ctx.browser.tabs().await.ok()?.into_iter().find(|t| t.tab == page.tab())?;
+    if tab.lent || tab.handoff.is_some() || !current() || !matches!(page.main_url().split(':').next(), Some("http" | "https")) {
+        return None;
+    }
+    let text = snapshot::preview(page, &c.tab_state).await.ok()?;
+    (current() && !text.is_empty() && text.len() <= 8192).then_some(text)
 }
 
 fn pointer_options(args: &Value, enabled: bool) -> PointerOptions {
@@ -332,8 +360,11 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
     }
     out.extend(extra);
     out.insert("tab".into(), json!(c.page.tab()));
-    c.page.release().await;
-    Ok(json_output(Value::Object(out)))
+    if matches!(wait, WaitUntil::None | WaitUntil::Commit) {
+        c.page.release().await;
+        return Ok(json_output(Value::Object(out)));
+    }
+    finish_navigation(c, out).await
 }
 
 // snapshot

@@ -552,7 +552,8 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 Ok(Err(error)) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tool call: {error}"), "code": "invalid-request" }))),
                 Err(response) => return finish(*response),
             };
-            match call_tool_keyed(&relay, request, client_pid, call_key).await {
+            let preview = client.is_some() && matches!(request.name.as_str(), "navigate" | "click");
+            match dispatch(&relay, request, client_pid, call_key, preview).await {
                 Ok(output) => json_response(StatusCode::OK, &serde_json::to_value(output).unwrap_or_default()),
                 Err((status, message)) => json_response(status, &json!({ "error": message })),
             }
@@ -778,6 +779,10 @@ fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Op
 
 /// [call_tool], with the caller's key for the call (CALL_HEADER) so POST /tools/cancel can stop it.
 pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, client_pid: Option<u32>, key: Option<String>) -> Result<ToolOutput, (StatusCode, String)> {
+    dispatch(relay, request, client_pid, key, false).await
+}
+
+async fn dispatch(relay: &Arc<Relay>, request: ToolCallRequest, client_pid: Option<u32>, key: Option<String>, preview: bool) -> Result<ToolOutput, (StatusCode, String)> {
     let tool = relay.tools.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|t| t.spec().name == request.name).cloned();
     let Some(tool) = tool else { return Err((StatusCode::NOT_FOUND, format!("Unknown tool: {}", request.name))) };
     relay.note_activity();
@@ -813,7 +818,8 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
         let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
-        tool.call(context, arguments).await
+        let call = tool.call(context, arguments);
+        if preview { browse_core::NAVIGATION_PREVIEW.scope((), call).await } else { call.await }
     })))));
     let abort = task.abort_handle();
     relay.call_started(id, abort.clone(), client_pid, key);

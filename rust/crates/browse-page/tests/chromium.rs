@@ -37,6 +37,43 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 </body></html>"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn navigation_preview_provides_live_refs_without_setting_a_diff_baseline() {
+    let h = harness!(false);
+    let url = h.server.page("/start", "<!doctype html><a href='/end'>Continue</a>");
+    let end = h.server.page("/end", "<!doctype html><h1>Arrived</h1><button>Continue</button>");
+    let preview = |out: browse_core::ToolOutput| {
+        let [browse_core::Content::Text { text: json }, browse_core::Content::Text { text }] = out.content.as_slice() else {
+            panic!("expected JSON followed by an outline: {out:?}");
+        };
+        (serde_json::from_str::<Value>(json).unwrap(), text.clone())
+    };
+    let nav = browse_core::NAVIGATION_PREVIEW.scope((), h.call("navigate", json!({ "url": url }))).await;
+    let (meta, start) = preview(nav);
+    assert_eq!(meta["url"], url);
+    assert!(h.err("snapshot", json!({ "diff": true })).await.contains("earlier snapshot"));
+    let first = ref_of(&start, "Continue");
+    let action = browse_core::NAVIGATION_PREVIEW.scope((), h.call("click", json!({ "ref": first }))).await;
+    let (meta, arrived) = preview(action);
+    assert_eq!(meta["url"], end);
+    assert!(arrived.contains("Arrived"));
+    assert_ne!(first, ref_of(&arrived, "Continue"));
+    h.err("click", json!({ "ref": first })).await;
+    let snapshot = h.ok("snapshot", json!({})).await;
+    assert_eq!(ref_of(&snapshot, "Continue"), ref_of(&arrived, "Continue"));
+    let same_page = browse_core::NAVIGATION_PREVIEW.scope((), h.call("click", json!({ "ref": ref_of(&snapshot, "Continue") }))).await;
+    assert!(!same_page.is_error);
+    assert_eq!(same_page.content.len(), 1);
+    let receipt = h.server.page("/receipt", "<!doctype html><h1>Receipt</h1>");
+    let out = browse_core::NAVIGATION_PREVIEW.scope((), h.call("navigate", json!({ "url": receipt }))).await;
+    assert!(preview(out).1.contains("Receipt"));
+    let frame = h.server.page("/frame", "<!doctype html><iframe src='/receipt'></iframe>");
+    let out = browse_core::NAVIGATION_PREVIEW.scope((), h.call("navigate", json!({ "url": frame }))).await;
+    assert!(!out.is_error);
+    assert_eq!(out.content.len(), 1);
+    assert!(h.ok("snapshot", json!({})).await.contains("Receipt"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_click_fill_and_refs() {
     let h = harness!(false);
     let url = h.server.page("/form", FORM);

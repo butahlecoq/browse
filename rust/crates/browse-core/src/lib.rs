@@ -411,6 +411,11 @@ pub enum Content {
     Image { data: String, #[serde(rename = "mimeType")] mime_type: String },
 }
 
+tokio::task_local! {
+    /// Direct MCP clients can consume text alongside the original JSON result.
+    pub static NAVIGATION_PREVIEW: ();
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: Vec<Content>,

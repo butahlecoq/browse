@@ -54,6 +54,34 @@ pub(crate) trait Probe: Sync {
     fn legacy(&self, deadline: Instant) -> impl Future<Output = ()> + Send;
 }
 
+/// An incidental read must not consume the next explicit snapshot's network
+/// watch or mark this document settled. Drop the preview if it changes.
+pub(crate) async fn preview(page: &Arc<TabPage>, capture: impl Future<Output = Result<Capture>>) -> Result<Capture> {
+    let frame = page.main_frame();
+    let budget = Duration::from_millis(450);
+    let driver = page.driver();
+    let (network, epoch) = tokio::join!(
+        driver.network_quiet(QUIET, budget, NetQuietDisarm::Never),
+        dom_quiet(page, &frame, QUIET, budget, true)
+    );
+    if !matches!(network, Ok(NetQuiet { quiet: true, .. }) | Err(DriverError::Unsupported(_))) || epoch.is_none() {
+        anyhow::bail!("page still loading");
+    }
+    let snapshot = capture.await?;
+    if snapshot.epoch != epoch || snapshot.entries.iter().any(|e| e.iframe) {
+        anyhow::bail!("page needs a full snapshot");
+    }
+    // Young documents without controls also set needs_settle. Recheck the
+    // tail observer rather than discarding every read-only result page.
+    if snapshot.needs_settle && wait_dom_quiet(page, &frame, QUIET, budget).await != epoch {
+        anyhow::bail!("page changed after capture");
+    }
+    if network.is_ok() && !matches!(driver.network_quiet(QUIET, Duration::ZERO, NetQuietDisarm::Never).await, Ok(NetQuiet { quiet: true, .. })) {
+        anyhow::bail!("network changed during capture");
+    }
+    Ok(snapshot)
+}
+
 /// Settles the page if it just navigated, then captures. `capture(first)` runs the capture; `first` is true only on
 /// the first pass, which alone may take capture's own short wait for pages that look unfinished (`needsSettle`).
 pub(crate) async fn settled<P, C, F>(probe: &P, legacy: bool, deadline: Instant, mut capture: C) -> Result<Capture>
