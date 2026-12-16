@@ -1056,6 +1056,20 @@ async fn drag_hover_select_reload_and_challenge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn domcontentloaded_on_an_existing_document_respects_other_conditions() {
+    let h = harness!(false);
+    // The tab predates attachment. A timeout shorter than the fallback poll
+    // interval must still let the already-complete document satisfy the wait.
+    let wait = json!({ "load": "domcontentloaded", "timeout": 300 });
+    let ready = h.json("wait_for", wait.clone()).await;
+    assert_eq!(ready["ok"], true);
+    let mut missing = wait;
+    missing["text"] = json!("not on the blank page");
+    let error = h.err("wait_for", missing).await;
+    assert!(error.contains("not on the blank page"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn navigation_statuses_redirects_timeouts_and_fragments() {
     let h = harness!(false);
     let landed = h.server.page("/__landed", "<!doctype html><title>Landed</title><main><h1 id=top>Landed Here</h1><p>Some Text</p></main>");

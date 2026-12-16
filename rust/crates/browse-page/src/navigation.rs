@@ -402,6 +402,22 @@ async fn any_frame_has_text(page: &Arc<TabPage>, main: &str, text: &str, exact: 
     Some(false)
 }
 
+// Attaching to an existing document can miss DOMContentLoaded. A complete
+// document already passed it; interactive alone can precede deferred scripts.
+async fn already_loaded(page: &Arc<TabPage>, deadline: Instant) -> bool {
+    let main = page.main_frame();
+    let Some(frame) = page.frame(&main) else { return false };
+    if frame.lifecycle.contains(&LoadState::DomContentLoaded) || page.dialog().is_some() || page.pending_navigation().is_some() {
+        return false;
+    }
+    let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400));
+    let call = page.call_value(&main, "frameInfo", vec![], false);
+    matches!(tokio::time::timeout(budget, call).await, Ok(Ok(info)) if info["readyState"] == "complete")
+        && page.pending_navigation().is_none()
+        && page.main_frame() == main
+        && page.frame(&main).is_some_and(|now| now.generation == frame.generation && now.navigation == frame.navigation)
+}
+
 /// Waits until every given condition holds. Returns a description of what was waited for.
 pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &WaitFor, timeout: Duration) -> Result<String> {
     if let Some(ms) = conditions.ms {
@@ -422,7 +438,8 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
         }
         let navigation = page.frame(&page.main_frame()).and_then(|f| f.navigation);
         let load = if load == WaitUntil::None { WaitUntil::Commit } else { load };
-        if !wait_for_state(page, load, navigation.as_ref(), deadline).await {
+        let complete = load == WaitUntil::DomContentLoaded && already_loaded(page, deadline).await;
+        if !complete && !wait_for_state(page, load, navigation.as_ref(), deadline).await {
             bail!("Timed out after {} ms waiting for the page to reach {load} (it is at {})", timeout.as_millis(), page.main_url());
         }
     }
