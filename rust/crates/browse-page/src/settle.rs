@@ -155,7 +155,7 @@ impl Probe for PageProbe<'_> {
     fn dom_quiet(&self, quiet: Duration, max: Duration) -> impl Future<Output = Option<u64>> + Send {
         let frame = self.frame.map(str::to_string).unwrap_or_else(|| self.page.main_frame());
         let page = self.page.clone();
-        async move { wait_dom_quiet(&page, &frame, quiet, max).await }
+        async move { dom_quiet(&page, &frame, quiet, max, true).await }
     }
 
     fn legacy(&self, deadline: Instant) -> impl Future<Output = ()> + Send {
@@ -168,8 +168,12 @@ impl Probe for PageProbe<'_> {
 /// arms the tail `MutationObserver` and returns `{ epoch, hidden: true }` so Rust sleeps unthrottled and re-reads the
 /// epoch instead of stalling on clamped page timers.
 pub(crate) async fn wait_dom_quiet(page: &Arc<TabPage>, frame: &str, quiet: Duration, max: Duration) -> Option<u64> {
+    dom_quiet(page, frame, quiet, max, false).await
+}
+
+async fn dom_quiet(page: &Arc<TabPage>, frame: &str, quiet: Duration, max: Duration, credit: bool) -> Option<u64> {
     let deadline = Instant::now() + max;
-    let call = page.call_value(frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64)], false);
+    let call = page.call_value(frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64), v(credit)], false);
     let answer = match tokio::time::timeout(max + SLACK, call).await {
         Ok(Ok(answer)) => answer,
         _ => return None,

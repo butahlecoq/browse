@@ -213,7 +213,7 @@ fn every_capture_reports_its_dom_epoch() {
     let capture: Capture = serde_json::from_value(serde_json::json!({ "entries": [], "epoch": 7 })).unwrap();
     assert_eq!(capture.epoch, Some(7));
     let source = crate::scripts::helpers();
-    assert!(source.contains("domQuiet(quietMs, maxMs)"));
+    assert!(source.contains("domQuiet(quietMs, maxMs, credit = false)"));
     assert_eq!(source.matches("withEpoch(domEpoch(), capture(").count(), 4);
 }
 #[derive(Clone, Copy)]

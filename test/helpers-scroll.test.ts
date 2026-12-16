@@ -128,6 +128,9 @@ function loadHelpers(
   }
   class FakeTextArea {}
   const factory = new Function(
+    "location",
+    "navigator",
+    "performance",
     "window",
     "document",
     "innerWidth",
@@ -142,7 +145,11 @@ function loadHelpers(
     "requestAnimationFrame",
     `return (${src})`,
   )
+  let now = 0
   const helpers = factory(
+    { href: "https://example.test/" },
+    { platform: "test" },
+    { now: () => now },
     fakeWindow,
     fakeDocument,
     viewport.width,
@@ -164,7 +171,8 @@ function loadHelpers(
     clickPoint: (el: FakeEl, position?: { x: number; y: number }) => { x: number; y: number; width?: number; height?: number; inViewport: boolean } | null
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
     capture: (settings: Record<string, unknown>) => { epoch: number; needsSettle?: boolean }
-    domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean; scripts?: boolean }>
+    frameInfo: () => unknown
+    domQuiet: (quietMs: number, maxMs: number, credit?: boolean) => Promise<{ epoch: number; hidden?: boolean; scripts?: boolean }>
     isLoginField: (el: unknown) => boolean
     isTextEntry: (el: unknown) => boolean
   }
@@ -179,6 +187,9 @@ function loadHelpers(
     FakeTextArea,
     getIoCalled: () => ioCalled,
     getRafCalled: () => rafCalled,
+    advance: (ms: number) => { now += ms },
+    queueMutation: () => { pendingRecords++ },
+    deliverMutation: () => { mutCb?.() },
     triggerMutation: () => {
       pendingRecords++
       mutCb?.()
@@ -238,6 +249,21 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(status).toBe("ok")
     expect(getRafCalled()).toBe(0)
     expect(elapsed).toBeLessThan(80)
+  })
+
+  test("only a continuously observed quiet interval can skip the snapshot wait", async () => {
+    for (const change of ["none", "queued", "delivered", "capture", "explicit"]) {
+      const { helpers, advance, queueMutation, deliverMutation } = loadHelpers("hidden")
+      helpers.frameInfo()
+      advance(150)
+      if (change === "queued") queueMutation()
+      if (change === "delivered") deliverMutation()
+      if (change === "capture") helpers.capture({})
+      const reply = await helpers.domQuiet(120, 1000, change !== "explicit")
+      expect(reply.hidden === true).toBe(change !== "none")
+      queueMutation()
+      expect(helpers.capture({}).epoch).toBeGreaterThan(reply.epoch)
+    }
   })
 
   test("hidden background tab domQuiet arms the tail observer and returns immediately for Rust sleep", async () => {

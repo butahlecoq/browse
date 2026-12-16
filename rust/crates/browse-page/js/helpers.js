@@ -6,25 +6,32 @@
   const capture = __CAPTURE__
   // The DOM epoch for the snapshot settle: domQuiet counts mutations while it waits, then keeps counting (the tail)
   // until the next capture reads the epoch, so a change between the two shows as a different epoch.
-  const dom = { epoch: 0, tail: null, timer: 0 }
+  const dom = { epoch: 0, tail: null, timer: 0, quietSince: null }
   const domEpoch = () => {
     if (dom.tail) {
       if (dom.tail.takeRecords().length) dom.epoch++
       dom.tail.disconnect()
       dom.tail = null
+      dom.quietSince = null
       clearTimeout(dom.timer)
     }
     return dom.epoch
   }
   const armDomTail = () => {
     if (dom.tail) {
-      if (dom.tail.takeRecords().length) dom.epoch++
+      if (dom.tail.takeRecords().length) {
+        dom.epoch++
+        dom.quietSince = null
+      }
       clearTimeout(dom.timer)
       dom.timer = setTimeout(domEpoch, 5000)
       return
     }
     if (typeof MutationObserver !== "function") return
-    const observer = new MutationObserver(() => { dom.epoch++ })
+    const observer = new MutationObserver(() => {
+      dom.epoch++
+      if (dom.quietSince !== null) dom.quietSince = performance.now()
+    })
     observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
     dom.tail = observer
     dom.timer = setTimeout(domEpoch, 5000)
@@ -815,6 +822,12 @@
     // status and redirects come from the navigation timing entry (redirectCount only counts same-origin redirects);
     // Chrome's error page reports the HTTP status or net error it shows.
     frameInfo() {
+      // Observe while the client decides what to do next. Credit only a
+      // continuous observation in this document, never the age of the URL.
+      if (!dom.tail && document.readyState !== "loading") {
+        armDomTail()
+        if (dom.tail) dom.quietSince = performance.now()
+      }
       const info = { url: location.href, origin: location.origin, title: document.title, readyState: document.readyState, platform: navigator.platform, contentType: document.contentType }
       const entry = performance.getEntriesByType?.("navigation")?.[0]
       if (entry?.responseStatus) info.status = entry.responseStatus
@@ -860,7 +873,15 @@
 
     // Resolves with { epoch } once the document (text included) has not changed for `quietMs`, or after `maxMs` at
     // most. It keeps counting changes until the next capture, which reports the epoch it ran at.
-    domQuiet(quietMs, maxMs) {
+    domQuiet(quietMs, maxMs, credit = false) {
+      if (credit && dom.tail && dom.quietSince !== null && performance.now() - dom.quietSince >= quietMs) {
+        if (!dom.tail.takeRecords().length) {
+          dom.quietSince = null
+          return Promise.resolve({ epoch: dom.epoch })
+        }
+        dom.epoch++
+        dom.quietSince = null
+      }
       if (document.visibilityState !== "visible") {
         // On a hidden tab without focus emulation, Chrome throttles setTimeout to ~1 Hz. Arm the tail observer and
         // let the Rust settle loop wait out quietMs using an unthrottled sleep instead.
