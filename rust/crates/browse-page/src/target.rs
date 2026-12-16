@@ -68,7 +68,7 @@ impl Spec {
 pub fn aria_role(role: &str) -> bool {
     matches!(
         role,
-        "button" | "checkbox" | "combobox" | "link" | "listbox" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" | "radio" | "searchbox" | "slider" | "spinbutton" | "switch" | "tab" | "textbox" | "treeitem"
+        "button" | "checkbox" | "combobox" | "link" | "listbox" | "listitem" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" | "radio" | "searchbox" | "slider" | "spinbutton" | "switch" | "tab" | "textbox" | "treeitem"
     )
 }
 

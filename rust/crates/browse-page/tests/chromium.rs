@@ -37,6 +37,30 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 </body></html>"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_item_refs_follow_the_pointer_boundary_and_check_the_label() {
+    let h = harness!(false);
+    let url = h.server.page("/list", r#"<!doctype html>
+        <ul onclick="document.title=event.target.textContent">
+          <li>Static</li>
+          <li style="cursor:pointer"><span>Alpha</span></li>
+          <li style="cursor:pointer" id="rename">Beta</li>
+          <li style="cursor:pointer">Third <button>Nested</button></li>
+          <li style="cursor:pointer;pointer-events:none">Inactive</li>
+        </ul>
+        <ul style="cursor:pointer"><li>Inherited</li></ul>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let text = h.ok("snapshot", json!({})).await;
+    assert_eq!(text.matches("ref=").count(), 3, "{text}");
+    let alpha = ref_of(&text, "listitem \"Alpha\"");
+    let beta = ref_of(&text, "listitem \"Beta\"");
+    ref_of(&text, "button \"Nested\"");
+    h.ok("click", json!({ "ref": alpha })).await;
+    h.ok("eval", json!({ "expression": "document.getElementById('rename').textContent='Gamma'" })).await;
+    h.err("click", json!({ "ref": beta, "timeout": 500 })).await;
+    assert!(h.ok("eval", json!({ "expression": "document.title" })).await.contains("Alpha"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_keeps_identical_actions_with_their_rows() {
     let h = harness!(false);
     let url = h.server.page("/rows", "<!doctype html><table>

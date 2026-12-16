@@ -982,7 +982,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const pointerItem = role === "listitem" && element.parentElement !== null && styleOf(element).cursor === "pointer" && styleOf(element).pointerEvents !== "none" && styleOf(element.parentElement).cursor !== "pointer" && !element.querySelector(`${controlSelector}, [tabindex], ul, ol, [role='list']`) && Boolean(safeText(element)), isInteractive = isInteractiveElement(element) || pointerItem, isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;

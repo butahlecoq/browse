@@ -107,6 +107,7 @@ export function snapshotRefAriaRole(role: string): Parameters<Page["getByRole"]>
     case "combobox":
     case "link":
     case "listbox":
+    case "listitem":
     case "menuitem":
     case "menuitemcheckbox":
     case "menuitemradio":

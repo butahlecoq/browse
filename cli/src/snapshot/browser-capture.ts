@@ -817,7 +817,15 @@ const captureSnapshotInBrowser = (
     if (role === "option" && element.querySelector?.("a[href], button")) {
       continue
     }
-    const isInteractive = isInteractiveElement(element)
+    // Delegated list controls often have neither a link nor a button.
+    // Keep the listitem role, and don't promote an inherited cursor or
+    // a container around a separate control.
+    const pointerItem = role === "listitem" && element.parentElement !== null &&
+      styleOf(element).cursor === "pointer" && styleOf(element).pointerEvents !== "none" &&
+      styleOf(element.parentElement).cursor !== "pointer" &&
+      !element.querySelector(`${controlSelector}, [tabindex], ul, ol, [role='list']`) &&
+      Boolean(safeText(element))
+    const isInteractive = isInteractiveElement(element) || pointerItem
     const isSafetyText = role === "alert" || role === "status"
     const isParagraph = element.localName === "p"
     const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
