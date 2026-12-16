@@ -115,7 +115,7 @@ SETUP
 RUNNING
   serve                       Run the relay in the foreground (agents start it on demand)
   restart                     Restart the relay with this terminal's environment; agent tabs stay open
-  mcp [--qa]                  The MCP server agents run (stdio); --qa adds step reporting and result references
+  mcp                         The MCP server agents run (stdio)
     --tools <plain|execute|all>
                               The tools this agent gets: plain tools, `execute` (plus status and tabs) or both
                               (default: plain for OpenCode, execute for others; OPENCODE_BROWSER_TOOLS overrides)

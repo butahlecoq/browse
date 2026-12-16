@@ -126,19 +126,6 @@ each entry's environment so agents start `browse mcp` on the relay the extension
 are the exception: add `OPENCODE_BROWSER_PORT` to their env by hand (an entry you write yourself needs it too). Install
 never removes a port it wrote, so if you stop pinning, delete it from those entries or re-run install with the new port.
 
-### Step-by-step QA (fork)
-
-Build this branch with `cargo build --locked --release --manifest-path rust/Cargo.toml -p browse`.
-Point your MCP client at the resulting `rust/target/release/browse` binary with `args: ["mcp", "--qa"]`.
-Supply numbered steps and expected results in the user's task. No separate plan file or checkpoint calls are needed.
-
-The QA profile asks the agent to check each outcome and cite the relevant replies. For example, if step 2 expects
-an empty cart, an agent might report `2 | expected empty | still shows one item [Q5] | fail`.
-Each reply, including errors, ends with a separate text block such as `[Q5]`. Hosts can match it to
-`result._meta["browse/qaReference"]` in the same stdio process. Numbers follow request order and restart at Q1.
-Keep the original transcript to check citations. References identify results; they do not verify verdicts.
-Omit `--qa` for the upstream control with the same binary and tool catalog.
-
 ### Pairing
 
 There's nothing to sign in to. Each browser pairs with browse once and gets a key of its own (see
