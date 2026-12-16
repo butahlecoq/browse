@@ -37,6 +37,23 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 </body></html>"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_keeps_identical_actions_with_their_rows() {
+    let h = harness!(false);
+    let url = h.server.page("/rows", "<!doctype html><table>
+        <tr><th>North</th><td><button>Open</button></td></tr>
+        <tr><th>South</th><td><button>Open</button></td></tr>
+        <tr><th>East</th><td><button>Open</button><button>Close</button></td></tr></table>");
+    let nav = browse_core::NAVIGATION_PREVIEW.scope((), h.ok("navigate", json!({ "url": url }))).await;
+    let full = h.ok("snapshot", json!({})).await;
+    assert!(!full.contains(" → "));
+    for (name, id) in [("North", "e1"), ("South", "e2")] {
+        assert_eq!(ref_of(&nav, name), id, "{nav}");
+        assert!(full.contains(&format!("button \"Open\" [ref={id}]")));
+    }
+    assert!(!nav.lines().find(|line| line.contains("East")).unwrap().contains("ref="));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn navigation_preview_provides_live_refs_without_setting_a_diff_baseline() {
     let h = harness!(false);
     let url = h.server.page("/start", "<!doctype html><a href='/end'>Continue</a>");

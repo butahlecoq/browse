@@ -1064,6 +1064,7 @@ async fn capture_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Op
                 format!("{found} The page has more than the snapshot could look through; narrow it with within.")
             }
             Some(found) => found,
+            None if preview => preview_text(&capture.entries, &lines),
             None => lines.join("\n"),
         };
         return Ok(if notes.is_empty() { found } else { format!("{}\n{}", notes.join("\n"), found) });
@@ -1075,6 +1076,29 @@ async fn capture_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Op
     let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
     lines.push(format!("{added} {}, {removed} {}, {unchanged} unchanged", plural(added, "addition", "additions"), plural(removed, "removal", "removals")));
     Ok(lines.join("\n"))
+}
+
+/// Keep a row and its single action on one line. Only join an actual
+/// structural child: indentation alone can be misleading after truncation.
+fn preview_text(entries: &[Entry], lines: &[String]) -> String {
+    let mut text = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            if let Some([row, action]) = entries.get(i - 1..=i)
+                && row.role == "row" && row.selector.is_none() && action.selector.is_some()
+                && let Some(key) = &row.key
+                && action.parent_keys.as_ref().and_then(|keys| keys.first()) == Some(key)
+                && !entries.get(i + 1).and_then(|e| e.parent_keys.as_ref()).is_some_and(|keys| keys.contains(key))
+            {
+                text.push_str(" → ");
+                text.push_str(line.trim_start().trim_start_matches("- "));
+                continue;
+            }
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    text
 }
 
 /// Playwright's AI-mode aria snapshot with refs, iframe documents merged under their iframe nodes. Refs are shown
