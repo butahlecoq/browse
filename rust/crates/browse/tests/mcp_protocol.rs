@@ -54,8 +54,13 @@ struct Mcp {
 
 impl Mcp {
     fn start(home: &Path, port: u16) -> Self {
+        Self::with_args(home, port, &[])
+    }
+
+    fn with_args(home: &Path, port: u16, args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_browse"))
             .arg("mcp")
+            .args(args)
             .env("OPENCODE_BROWSER_HOME", home)
             .env("OPENCODE_BROWSER_PORT", port.to_string())
             .env("OPENCODE_BROWSER_AUTOSTART", "0")
@@ -239,6 +244,22 @@ fn mcp_speaks_both_eras_and_shares_tabs_across_connections() {
     assert!(listed.get("resultType").is_none(), "an initialize connection keeps the older result shape: {listed}");
     let status = legacy.request("tools/call", json!({ "name": "status", "arguments": {} }));
     assert_ne!(status["isError"], true, "{status}");
+    assert!(status.get("_meta").is_none());
+    assert!(!init["instructions"].as_str().unwrap().contains("QA steps:"));
+
+    // The QA client uses the same relay and catalog. Only its own replies carry references.
+    let mut qa = Mcp::with_args(&home, port, &["--qa"]);
+    let init = qa.request("initialize", json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"opencode","version":"test"}}));
+    assert!(init["instructions"].as_str().unwrap().contains("QA steps:"));
+    assert_eq!(qa.request("tools/list", json!({}))["tools"], listed["tools"]);
+    let ok = qa.request("tools/call", json!({"name":"status","arguments":{}}));
+    assert_ne!(ok["isError"], true);
+    assert_eq!(ok["_meta"]["browse/qaReference"], "Q1");
+    assert_eq!(ok["content"].as_array().unwrap().last().unwrap()["text"], "[Q1]");
+    let failed = qa.request("tools/call", json!({"name":"no_such_tool","arguments":{}}));
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["_meta"]["browse/qaReference"], "Q2");
+    assert_ne!(failed["content"][0]["text"], "[Q2]");
 
     // (b) A 2026-07-28 client probes with server/discover and never initializes.
     let mut modern = Mcp::start(&home, port);
@@ -370,5 +391,12 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let init = legacy.request("initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": skills, "clientInfo": { "name": "opencode", "version": "test" } }));
     assert!(init.get("instructions").is_none(), "{init}");
     assert_eq!(legacy.request("skills/list", json!({}))["skills"][0]["uri"], "skill://browse/SKILL.md");
+    let mut qa = Mcp::with_args(&home, port, &["--qa"]);
+    qa.request("server/discover", json!({"_meta":meta}));
+    let resource = qa.request("resources/read", json!({"_meta":meta,"uri":"skill://browse/SKILL.md"}));
+    assert!(resource["contents"][0]["text"].as_str().unwrap().contains("QA steps:"));
+    let result = qa.request("tools/call", json!({"name":"status","arguments":{},"_meta":meta}));
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["_meta"]["browse/qaReference"], "Q1");
     let _ = std::fs::remove_dir_all(&home);
 }

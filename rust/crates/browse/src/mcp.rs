@@ -1,4 +1,4 @@
-//! `browse mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) that forwards to the relay and nothing more. It
+//! `browse mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) that forwards to the relay. It
 //! speaks both protocol eras: a pre-2026 client opens with `initialize` (the newest revision it offers), and a
 //! 2026-07-28 client skips the handshake, probes with `server/discover` and then sends the per-request `_meta` envelope
 //! on every call. It passes the client's `clientInfo.name` along (browse_core::CLIENT_HEADER), and the tools it was
@@ -33,6 +33,7 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 /// `instructions`; every other client gets `instructions` and no skill.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
+const QA: &str = include_str!("qa.md");
 const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
 
 #[derive(Default)]
@@ -75,6 +76,16 @@ fn requested_tools(args: &[String]) -> anyhow::Result<Option<String>> {
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     let requested = requested_tools(args)?;
     let tools = requested.as_deref();
+    let qa = args.iter().any(|arg| arg == "--qa");
+    let instructions = |client: &str| {
+        let mut text = relay::instructions(client, tools);
+        if qa {
+            text.push_str("\n\n");
+            text.push_str(QA);
+        }
+        text
+    };
+    let mut sequence = 0u64;
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let running = Arc::new(Running::default());
     let noted = Arc::new(AtomicBool::new(false));
@@ -138,7 +149,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                     "serverInfo": {"name": "browse", "version": VERSION},
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client, tools));
+                    result["instructions"] = json!(instructions(&client));
                 }
                 reply(&out, id, result);
             }
@@ -155,7 +166,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                     "_meta": { META_SERVER: {"name": "browse", "version": VERSION} },
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client, tools));
+                    result["instructions"] = json!(instructions(&client));
                 }
                 reply(&out, id, result);
             }
@@ -165,6 +176,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
+                // Assign in request order, not completion order. Cancelled requests leave gaps.
+                sequence += 1;
+                let reference = sequence;
                 let (out, running, noted, client) = (out.clone(), running.clone(), noted.clone(), client.clone());
                 *running.count.lock().unwrap() += 1;
                 let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
@@ -183,7 +197,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                     }
                     // A cancelled request gets no response (MCP cancellation).
                     if !cancelled {
+                        if qa {
+                            result.content.push(Content::Text { text: format!("[Q{reference}]") });
+                        }
                         let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
+                        if qa {
+                            value["_meta"] = json!({"browse/qaReference": format!("Q{reference}")});
+                        }
                         if modern && let Value::Object(object) = &mut value {
                             object.insert("resultType".into(), json!("complete"));
                         }
@@ -200,19 +220,19 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
                 Some(SKILL_URI) if skills => {
-                    let text = frozen(&mut skill, &client, || skill_file(&client, tools)).to_string();
+                    let text = frozen(&mut skill, &client, || skill_file(&instructions(&client))).to_string();
                     let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": text }] });
                     reply(&out, id, if modern { cached(result) } else { result });
                 }
                 uri => unknown(&out, id, uri),
             },
             "skills/list" if skills => {
-                let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
+                let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&instructions(&client))));
                 reply(&out, id, listed(json!({ "skills": [entry] })));
             }
             "skills/get" if skills => match params.get("uri").and_then(Value::as_str) {
                 Some(SKILL_URI) => {
-                    let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
+                    let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&instructions(&client))));
                     reply(&out, id, cached(json!({ "skill": entry })));
                 }
                 uri => unknown(&out, id, uri),
@@ -240,11 +260,11 @@ fn capabilities(tools: Value, skills: bool) -> Value {
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
-fn skill_file(client: &str, tools: Option<&str>) -> String {
+fn skill_file(instructions: &str) -> String {
     format!(
         "---\nname: browse\ndescription: {}\n---\n\n{}\n",
         serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
-        relay::instructions(client, tools).trim_end()
+        instructions.trim_end()
     )
 }
 
