@@ -178,7 +178,8 @@ const captureSnapshotInBrowser = (
   const detailsFor = (element: Element): string | undefined => {
     const details: string[] = []
     if (element instanceof HTMLInputElement) {
-      if (element.type === "checkbox" || element.type === "radio") details.push(element.checked ? "checked" : "unchecked")
+      if (element.type === "checkbox" && element.indeterminate) details.push("checked=mixed")
+      else if (element.type === "checkbox" || element.type === "radio") details.push(element.checked ? "checked" : "unchecked")
     }
     const ariaChecked = element.getAttribute("aria-checked")
     if ((ariaChecked === "true" || ariaChecked === "false" || ariaChecked === "mixed") && !(element instanceof HTMLInputElement)) {
@@ -206,6 +207,25 @@ const captureSnapshotInBrowser = (
     }
     const expanded = element.getAttribute("aria-expanded")
     if (expanded) details.push(`expanded=${expanded}`)
+    if (expanded && element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) {
+      const id = element.getAttribute("aria-controls")?.trim()
+      const tree = element.getRootNode()
+      if (id && id.length <= 128 && !/\s/.test(id) && (tree instanceof Document || tree instanceof ShadowRoot)) {
+        const regions = tree.querySelectorAll(`#${CSS.escape(id)}`)
+        const region = regions.length === 1 ? regions[0] : null
+        if (region && !region.contains(element)) {
+          if (getComputedStyle(region).display === "none") {
+            details.push("controlled-region=hidden(display:none)")
+          } else if (region.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+            const fields = region.querySelectorAll("input:not([type=hidden]), textarea, select")
+            if (fields.length === 1 && fields[0].checkVisibility({ opacityProperty: true, visibilityProperty: true }) && isVisible(fields[0])) {
+              const name = accessibleName(fields[0])
+              if (name && name.length <= 80 && !/[\r\n\[\]]/.test(name)) details.push(`visible-controlled-field=${JSON.stringify(name)}`)
+            }
+          }
+        }
+      }
+    }
     if (element instanceof HTMLDetailsElement) details.push(`expanded=${element.open}`)
     if (element instanceof HTMLDialogElement) {
       details.push(`open=${element.open}`)

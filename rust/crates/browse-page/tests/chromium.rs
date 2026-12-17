@@ -61,6 +61,51 @@ async fn list_item_refs_follow_the_pointer_boundary_and_check_the_label() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choice_preview_tracks_rendered_fields_and_preserves_the_diff_baseline() {
+    let h = harness!(false);
+    let url = h.server.page("/choices", r#"<!doctype html>
+        <label><input type=checkbox id=parent>All</label>
+        <label><input type=checkbox aria-controls=panel aria-expanded=false
+          onchange="document.getElementById('panel').hidden=!this.checked;
+                    document.getElementById('parent').indeterminate=this.checked">Details</label>
+        <div id=panel hidden><label>Reference<input></label></div>
+        <label><input type=checkbox aria-controls=ambiguous aria-expanded=false>Other</label>
+        <div id=ambiguous hidden></div><div id=ambiguous></div>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let initial = h.ok("snapshot", json!({})).await;
+    assert_eq!(initial.matches("controlled-region=hidden").count(), 1);
+    assert!(!initial.contains("Reference"));
+    let id = ref_of(&initial, "Details");
+    let opened = browse_core::NAVIGATION_PREVIEW.scope((), h.ok("click", json!({ "ref": id }))).await;
+    assert!(opened.contains("checked=mixed"), "{opened}");
+    assert!(opened.contains("visible-controlled-field=\"Reference\""), "{opened}");
+    let field = ref_of(&opened, "textbox \"Reference\"");
+    let diff = h.ok("snapshot", json!({ "diff": true })).await;
+    assert!(diff.contains("Reference"), "{diff}");
+    h.ok("click", json!({ "ref": field })).await;
+    let closed = browse_core::NAVIGATION_PREVIEW.scope((), h.ok("click", json!({ "ref": id }))).await;
+    assert!(closed.contains("controlled-region=hidden(display:none)"), "{closed}");
+    assert!(!closed.contains("Reference") && !closed.contains("checked=mixed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipped_choices_use_only_their_own_unambiguous_label() {
+    let h = harness!(false);
+    let url = h.server.page("/clipped", r#"<!doctype html>
+        <style>input{position:absolute;left:1px;width:1px;height:1px;clip:rect(0,0,0,0)}
+        label{display:block;width:120px;margin:12px 150px}</style>
+        <input id=a type=radio name=g><label for=a>First</label>
+        <input id=b type=radio name=g><label for=b>Second</label>
+        <input id=c type=checkbox><label for=c>Third</label><label for=c>Alias</label>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let initial = h.ok("snapshot", json!({})).await;
+    h.ok("click", json!({ "ref": ref_of(&initial, "Second") })).await;
+    h.err("click", json!({ "selector": "#c", "timeout": 500 })).await;
+    let selected = h.ok("eval", json!({ "expression": "Array.from(document.querySelectorAll('input:checked'), n => n.id).join(',')" })).await;
+    assert_eq!(selected.trim_matches('"'), "b");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_keeps_identical_actions_with_their_rows() {
     let h = harness!(false);
     let url = h.server.page("/rows", "<!doctype html><table>

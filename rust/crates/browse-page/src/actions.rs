@@ -20,6 +20,7 @@ const HIT_RETRIES: usize = 3;
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
+    pub choice_label: bool,
     pub timeout: Duration,
     pub force: bool,
     /// Offset from the element's top-left corner, in CSS pixels.
@@ -86,7 +87,7 @@ pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &
         if force {
             return Ok((resolved, None));
         }
-        let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
+        let options = PointerOptions { choice_label: false, timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
         match reach(page, input, &resolved, deadline, options, false).await {
             Ok(point) => return Ok((resolved, point)),
             Err(Prepare::Detached) if Instant::now() < deadline => {
@@ -140,7 +141,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     scroll_into_view(page, input, element).await?;
     let mut hit_attempts = 0;
     loop {
-        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y }))),v(options.choice_label)], true).await?;
         if point.is_null() {
             if !wait_for_point || Instant::now() >= deadline || options.force {
                 return Ok(None);

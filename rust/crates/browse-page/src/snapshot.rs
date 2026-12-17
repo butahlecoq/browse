@@ -774,6 +774,14 @@ pub(crate) async fn preview(page: &Arc<TabPage>, tab_state: &PageTab) -> Result<
     capture_snapshot(page, tab_state, &options, true).await
 }
 
+pub(crate) async fn choices(page: &Arc<TabPage>, tab_state: &PageTab) -> Result<String> {
+    let options = Options::from_args(&json!({
+        "find":"/^ *- (radio|checkbox|switch) /", "context":0,
+        "maxItems":32, "frames":false, "timeout":900, "interactive":true, "compact":false
+    }));
+    capture_snapshot(page, tab_state, &options, true).await
+}
+
 async fn capture_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options, preview: bool) -> Result<String> {
     if options.aria {
         return aria_snapshot(page, tab_state, options).await;
@@ -999,7 +1007,15 @@ async fn capture_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Op
         // A find snapshot keeps only the lines it shows: the refs it gave lines it doesn't show are never handed out.
         let (rendered, lines, fresh, found) = match find {
             Some(query) => {
-                let (found, shown) = find_some_lines(&lines, query, options.context, Some(max_items.max(1) as usize))?;
+                let (mut found, mut shown) = find_some_lines(&lines, query, options.context, Some(max_items.max(1) as usize))?;
+                if preview && !shown.is_empty() && lines.len() <= 16 && !capture.truncated {
+                    found = lines.join("\n");
+                    shown = (0..lines.len()).collect();
+                }
+                if preview && (shown.is_empty() || found.len() + capture.notes.join("\n").len() + 1 > 8192
+                    || refs.aria.is_some() || refs.document != Some(document) || refs.tab != Some(page.tab())) {
+                    bail!("no compatible choice preview");
+                }
                 fn pick<T>(list: Vec<T>, shown: &std::collections::BTreeSet<usize>) -> Vec<T> {
                     list.into_iter().enumerate().filter(|(i, _)| shown.contains(i)).map(|(_, item)| item).collect()
                 }

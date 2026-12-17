@@ -213,7 +213,7 @@ async fn upload_through_file_chooser(
         &c.tab_state,
         input,
         spec,
-        PointerOptions { timeout, force: false, position: None, hit_test: true, enabled: true },
+        PointerOptions { choice_label: false, timeout, force: false, position: None, hit_test: true, enabled: true },
     )
     .await?;
     // Move first, so only the press that follows arming can open the chooser.

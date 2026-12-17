@@ -208,16 +208,23 @@ where
 async fn finish_navigation(c: &Ctx, fields: Map<String, Value>) -> Result<ToolOutput> {
     let value = Value::Object(fields);
     let preview = if browse_core::NAVIGATION_PREVIEW.try_with(|_| ()).is_ok()
-        && value["navigated"] == true
+        && (value["navigated"] == true || value["clicked"].as_str().is_some_and(|label|
+            ["label ", "radio ", "checkbox ", "switch "].iter().any(|prefix| label.starts_with(prefix))))
         && ["warning", "pending", "dialog", "challenge", "newTabs", "crashed"].iter().all(|k| value.get(k).is_none())
     {
         tokio::time::timeout(Duration::from_secs(1), navigation_preview(c, &value)).await.ok().flatten()
     } else {
         None
     };
+    let navigated = value["navigated"] == true;
     let mut output = json_output(value);
     if let Some(text) = preview {
-        output.content.push(browse_core::Content::Text { text: format!("Snapshot:\n{text}") });
+        let heading = if navigated {
+            "Snapshot"
+        } else {
+            "Interactive snapshot after click (main document, may be partial)"
+        };
+        output.content.push(browse_core::Content::Text { text: format!("{heading}:\n{text}") });
     }
     c.page.release().await;
     Ok(output)
@@ -235,12 +242,17 @@ async fn navigation_preview(c: &Ctx, result: &Value) -> Option<String> {
     if tab.lent || tab.handoff.is_some() || !current() || !matches!(page.main_url().split(':').next(), Some("http" | "https")) {
         return None;
     }
-    let text = snapshot::preview(page, &c.tab_state).await.ok()?;
+    let text = if result["navigated"] == true {
+        snapshot::preview(page, &c.tab_state).await.ok()?
+    } else {
+        snapshot::choices(page, &c.tab_state).await.ok()?
+    };
     (current() && !text.is_empty() && text.len() <= 8192).then_some(text)
 }
 
 fn pointer_options(args: &Value, enabled: bool) -> PointerOptions {
     PointerOptions {
+        choice_label: false,
         timeout: timeout_arg(args, ACTION_TIMEOUT_MS),
         force: bool_arg(args, "force"),
         position: args.get("position").and_then(|p| Some(Point { x: p.get("x")?.as_f64()?, y: p.get("y")?.as_f64()? })),
@@ -393,7 +405,8 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
     let modifiers = modifiers_arg(&args);
-    let options = pointer_options(&args, true);
+    let mut options = pointer_options(&args, true);
+    options.choice_label = !options.force && button == "left" && count == 1 && modifiers.is_empty();
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             let (label, at) = match (&spec, point) {
@@ -547,7 +560,7 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 if kind == "radio" && !desired {
                     bail!("{} is a radio button; check another option instead of unchecking it", label);
                 }
-                let (_, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, PointerOptions { timeout, force, position: None, hit_test: true, enabled: true }).await?;
+                let (_, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, PointerOptions { choice_label: false, timeout, force, position: None, hit_test: true, enabled: true }).await?;
                 input.click(at, "left", 1).await?;
                 let now = c.page.call_element(&resolved.element, "isChecked", vec![], true).await.ok().and_then(|v| v.as_bool());
                 if now == Some(current) {
@@ -1003,7 +1016,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             } else if dx != 0.0 || dy != 0.0 {
                 let at = match &spec {
                     Some(spec) => {
-                        let (_, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { timeout, force: false, position: None, hit_test: false, enabled: false }).await?;
+                        let (_, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { choice_label: false, timeout, force: false, position: None, hit_test: false, enabled: false }).await?;
                         at
                     }
                     None => {

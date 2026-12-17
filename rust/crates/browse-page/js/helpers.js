@@ -557,13 +557,25 @@
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
-    clickPoint(element, position) {
+    clickPoint(element, position, choiceLabel = false) {
       const rects = Array.from(element.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)
       const viewport = { width: document.documentElement.clientWidth || innerWidth, height: document.documentElement.clientHeight || innerHeight }
       if (rects.length === 0) return null
       if (position) {
         const box = element.getBoundingClientRect()
         return { x: box.left + position.x, y: box.top + position.y, inViewport: true, viewport }
+      }
+      if (choiceLabel && element instanceof HTMLInputElement && ["radio", "checkbox"].includes(element.type)
+          && rects.length === 1 && rects[0].width <= 1 && rects[0].height <= 1
+          && getComputedStyle(element).clip === "rect(0px, 0px, 0px, 0px)" && element.labels?.length === 1) {
+        const label = element.labels[0]
+        if (label.control === element && label.checkVisibility({opacityProperty:true,visibilityProperty:true})
+            && !label.querySelector("a, button, select, textarea, [role], [contenteditable], [tabindex]")
+            && [...label.querySelectorAll("input")].every(input => input === element)) {
+          const point = this.clickPoint(label, null)
+          if (point?.inViewport && element.getRootNode().elementFromPoint(point.x, point.y)?.closest("label") === label)
+            return { x: point.x, y: point.y, inViewport: true, viewport }
+        }
       }
       for (const rect of rects) {
         const left = Math.max(rect.left, 0)
